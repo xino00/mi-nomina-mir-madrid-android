@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Mi nómina MIR Madrid</string>
+    <string name="app_subtitle">SERMAS · 2026–2027</string>
+
+    <string name="nav_receipt">Nómina</string>
+    <string name="nav_month">Mes</string>
+    <string name="nav_profile">Perfil</string>
+
+    <string name="action_copy_receipt">Copiar recibo</string>
+    <string name="action_share_receipt">Compartir recibo</string>
+    <string name="action_reset_data">Restablecer datos</string>
+    <string name="action_cancel">Cancelar</string>
+    <string name="action_confirm_reset">Restablecer</string>
+    <string name="action_add_row">Añadir tramo</string>
+    <string name="action_reset_auto">Volver a automático</string>
+    <string name="action_reset_month">Restablecer ajustes automáticos</string>
+    <string name="action_suggest_dates">Proponer fechas de curso</string>
+    <string name="action_prev_month">Mes anterior</string>
+    <string name="action_next_month">Mes siguiente</string>
+
+    <string name="badge_estimate">Estimación</string>
+    <string name="badge_reconcile">Conciliación</string>
+    <string name="badge_published">Publicada</string>
+    <string name="badge_provisional">Provisional</string>
+    <string name="badge_manual">Manual</string>
+    <string name="badge_auto">Automático</string>
+
+    <string name="receipt_title">Recibo de nómina</string>
+    <string name="receipt_net_label">Líquido a percibir</string>
+    <string name="receipt_full_calc">Ver cálculo completo</string>
+    <string name="receipt_warnings_title">Supuestos y límites</string>
+    <string name="receipt_sources_title">Fuentes oficiales</string>
+    <string name="receipt_copied">Resumen del recibo copiado al portapapeles.</string>
+    <string name="receipt_copy_empty">Completa los datos antes de copiar el recibo.</string>
+    <string name="receipt_no_browser">No se encontró una aplicación para abrir el enlace.</string>
+    <string name="receipt_no_share">No se encontró una aplicación para compartir el recibo.</string>
+    <string name="receipt_share_chooser">Compartir recibo</string>
+    <string name="receipt_limits_body">Solo meses ordinarios de 2026–2027 a jornada completa. Bajas, jornada parcial, finiquitos y atrasos complejos no tienen liquidación automática. No se certifica el cumplimiento de jornada.</string>
+
+    <string name="storage_local_ok">Tus datos se guardan solo en este dispositivo. Sin envíos de red.</string>
+    <string name="storage_corrupt">No se pudo recuperar la configuración anterior. Se han cargado los valores por defecto.</string>
+    <string name="storage_write_error">No se pudo guardar en el dispositivo. El cálculo sigue funcionando en memoria.</string>
+
+    <string name="reset_dialog_title">¿Restablecer todos los datos?</string>
+    <string name="reset_dialog_body">Se eliminarán tu perfil, las guardias, los días especiales y los ajustes guardados en este dispositivo.</string>
+    <string name="reset_done">Datos restablecidos a los valores iniciales.</string>
+</resources>
