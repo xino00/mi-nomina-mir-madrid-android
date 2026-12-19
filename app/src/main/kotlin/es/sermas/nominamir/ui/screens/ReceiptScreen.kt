@@ -1,9 +1,11 @@
 package es.sermas.nominamir.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -36,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -45,17 +48,26 @@ import androidx.compose.ui.unit.dp
 import es.sermas.nominamir.R
 import es.sermas.nominamir.core.AppMode
 import es.sermas.nominamir.core.CalculationResult
+import es.sermas.nominamir.core.DecimalParse
 import es.sermas.nominamir.core.IssuedComparison
+import es.sermas.nominamir.core.Overrides
+import es.sermas.nominamir.core.Profile
 import es.sermas.nominamir.core.REVIEW_DATE
 import es.sermas.nominamir.core.ReceiptLineItem
 import es.sermas.nominamir.core.ReceiptModel
 import es.sermas.nominamir.core.SOURCES
+import es.sermas.nominamir.core.addMonth
+import es.sermas.nominamir.core.fixedAt
 import es.sermas.nominamir.core.formatEur
 import es.sermas.nominamir.core.formatMonthLabel
 import es.sermas.nominamir.core.formatNumber
 import es.sermas.nominamir.core.formatReviewDateNumeric
+import es.sermas.nominamir.core.gradeOn
 import es.sermas.nominamir.core.modeLabel
+import es.sermas.nominamir.core.monthDays
+import es.sermas.nominamir.core.parseDecimal
 import es.sermas.nominamir.core.sourceByKey
+import es.sermas.nominamir.core.validDate
 import es.sermas.nominamir.ui.NominaUiState
 import es.sermas.nominamir.ui.components.ExpandableSection
 import es.sermas.nominamir.ui.components.PaperStamp
@@ -76,10 +88,10 @@ fun ReceiptScreen(
     onGoToMonth: () -> Unit,
     onMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
+    scrollState: ScrollState = rememberScrollState(),
     contentPadding: PaddingValues = PaddingValues(16.dp)
 ) {
     val context = LocalContext.current
-    val scrollState = rememberScrollState()
 
     Column(
         modifier = modifier
@@ -138,6 +150,7 @@ fun ReceiptScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun OnboardingBanner(
     onGoToProfile: () -> Unit,
@@ -164,9 +177,10 @@ private fun OnboardingBanner(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onPrimaryContainer
             )
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Button(
                     onClick = onGoToProfile,
@@ -276,7 +290,7 @@ private fun PaperReceiptCard(
             } else {
                 val activeErrors = if (uiState.state.configured) calc.errors else emptyList()
                 if (activeErrors.isNotEmpty()) {
-                    ErrorBox(
+                    ReceiptErrorBox(
                         errors = activeErrors,
                         modifier = Modifier.padding(horizontal = 20.dp)
                     )
@@ -317,18 +331,17 @@ private fun PaperReceiptCard(
                 color = MaterialTheme.colorScheme.outlineVariant
             )
 
-            Row(
+            FlowRow(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedButton(
                     onClick = onCopy,
                     enabled = uiState.receiptText.isNotBlank(),
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
+                    modifier = Modifier.heightIn(min = 48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.ContentCopy,
@@ -341,9 +354,7 @@ private fun PaperReceiptCard(
                 Button(
                     onClick = onShare,
                     enabled = uiState.receiptText.isNotBlank(),
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
+                    modifier = Modifier.heightIn(min = 48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Share,
@@ -404,7 +415,7 @@ private fun ReconcileReceiptBody(
     val errors = rec?.errors.orEmpty()
 
     if (errors.isNotEmpty()) {
-        ErrorBox(
+        ReceiptErrorBox(
             errors = errors,
             modifier = Modifier.padding(horizontal = 20.dp)
         )
@@ -420,17 +431,50 @@ private fun ReconcileReceiptBody(
 
     val net = rec?.net
     if (net != null) {
-        val diff = rec.difference
-        val note = when {
-            diff == null -> "El líquido se obtiene restando SS, IRPF y otros descuentos al total devengado."
-            diff == 0.0 -> "Coincide al céntimo con el líquido declarado en tu nómina."
-            else -> "Diferencia (calculado menos declarado): ${formatEur(diff)}."
+        val r = uiState.state.reconcile
+        val grossVal = (parseDecimal(r.gross) as? DecimalParse.Valid)?.value ?: 0.0
+        val ssVal = (parseDecimal(r.ss) as? DecimalParse.Valid)?.value ?: 0.0
+        val withheldVal = (parseDecimal(r.withheld) as? DecimalParse.Valid)?.value ?: 0.0
+        val otherVal = (parseDecimal(r.otherDeductions) as? DecimalParse.Valid)?.value ?: 0.0
+        val totalDed = ssVal + withheldVal + otherVal
+
+        Column(modifier = Modifier.fillMaxWidth()) {
+            SectionHeaderBar(title = "Conceptos transcritos")
+            ReceiptRow(
+                item = ReceiptLineItem(label = "Total devengado", amount = grossVal, badge = "Manual"),
+                shaded = true,
+                negative = false
+            )
+            ReceiptRow(
+                item = ReceiptLineItem(label = "Seguridad Social", amount = ssVal, note = "Deducción (negativo si es devolución)", badge = "Manual"),
+                shaded = false,
+                negative = false
+            )
+            ReceiptRow(
+                item = ReceiptLineItem(label = "IRPF retenido", amount = withheldVal, note = "Deducción (negativo si es devolución)", badge = "Manual"),
+                shaded = true,
+                negative = false
+            )
+            ReceiptRow(
+                item = ReceiptLineItem(label = "Demás descuentos", amount = otherVal, note = "Deducción (negativo si es devolución)", badge = "Manual"),
+                shaded = false,
+                negative = false
+            )
+            TotalSubRow(label = "Total deducciones", amount = formatEur(totalDed))
+            Spacer(modifier = Modifier.height(10.dp))
+
+            val diff = rec.difference
+            val note = when {
+                diff == null -> "Comprobación: ${formatEur(grossVal)} − (${formatEur(ssVal)}) − (${formatEur(withheldVal)}) − (${formatEur(otherVal)}) = ${formatEur(net)}."
+                diff == 0.0 -> "Coincide al céntimo con el líquido declarado. ${formatEur(grossVal)} − (${formatEur(ssVal)}) − (${formatEur(withheldVal)}) − (${formatEur(otherVal)}) = ${formatEur(net)}."
+                else -> "Diferencia (calculado menos declarado): ${formatEur(diff)}. Ecuación: ${formatEur(grossVal)} − (${formatEur(ssVal)}) − (${formatEur(withheldVal)}) − (${formatEur(otherVal)}) = ${formatEur(net)}."
+            }
+            NetSummaryBlock(
+                label = "Líquido calculado",
+                amount = formatEur(net),
+                note = note
+            )
         }
-        NetSummaryBlock(
-            label = "Líquido calculado",
-            amount = formatEur(net),
-            note = note
-        )
     } else {
         NetSummaryBlock(
             label = "Líquido calculado",
@@ -476,35 +520,46 @@ private fun IssuedComparisonCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             } else {
-                Row(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = "Concepto",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1.3f)
-                    )
-                    Text(
-                        text = "Estimada",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.End,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = "Diferencia",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.End,
-                        modifier = Modifier.weight(1f)
-                    )
+                val fontScale = LocalDensity.current.fontScale
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val compactTable = maxWidth < 330.dp || fontScale > 1.25f
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (!compactTable) {
+                            Row(modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = "Concepto",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1.2f)
+                                )
+                                Text(
+                                    text = "Estimada",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.End,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "Diferencia",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.End,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                        DiffTableRow("Total devengado", calc.gross, comparison.grossDiff, compact = compactTable)
+                        DiffTableRow("Seguridad Social", calc.ss, comparison.ssDiff, compact = compactTable)
+                        DiffTableRow("IRPF retenido", calc.withheld, comparison.withheldDiff, compact = compactTable)
+                        DiffTableRow("Otros descuentos", calc.otherDeductions, comparison.otherDeductionsDiff, compact = compactTable)
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                        DiffTableRow("Líquido a percibir", calc.net, netDiff, bold = true, compact = compactTable)
+                    }
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-                DiffTableRow("Total devengado", calc.gross, comparison.grossDiff)
-                DiffTableRow("Seguridad Social", calc.ss, comparison.ssDiff)
-                DiffTableRow("IRPF retenido", calc.withheld, comparison.withheldDiff)
-                DiffTableRow("Otros descuentos", calc.otherDeductions, comparison.otherDeductionsDiff)
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-                DiffTableRow("Líquido a percibir", calc.net, netDiff, bold = true)
                 StatusTag(
                     text = if (netDiff == 0.0) "Conciliación exacta" else "Revisa las diferencias",
                     style = if (netDiff == 0.0) TagStyle.SUCCESS else TagStyle.PROVISIONAL,
@@ -529,47 +584,81 @@ private fun IssuedComparisonCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DiffTableRow(
     label: String,
     estimated: Double,
     diff: Double?,
-    bold: Boolean = false
+    bold: Boolean = false,
+    compact: Boolean = false
 ) {
     val weight = if (bold) FontWeight.SemiBold else FontWeight.Normal
-    val diffText = diff?.let {
-        when {
-            it > 0.0 -> "+${formatEur(it)}"
-            else -> formatEur(it)
+    val diffText = diff?.let { if (it > 0.0) "+${formatEur(it)}" else formatEur(it) } ?: "—"
+    val diffColor = if (diff == null || diff == 0.0) {
+        MaterialTheme.colorScheme.onSurface
+    } else {
+        MaterialTheme.colorScheme.primary
+    }
+
+    if (compact) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 2.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = weight)
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "Est.: ${formatEur(estimated)}",
+                    style = AmountRowStyle.copy(fontSize = MaterialTheme.typography.bodySmall.fontSize, fontWeight = weight),
+                    softWrap = false
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Dif.: $diffText",
+                    style = AmountRowStyle.copy(fontSize = MaterialTheme.typography.bodySmall.fontSize, fontWeight = weight),
+                    color = diffColor,
+                    softWrap = false
+                )
+            }
         }
-    } ?: "—"
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 3.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodySmall.copy(fontWeight = weight),
-            modifier = Modifier.weight(1.3f)
-        )
-        Text(
-            text = formatEur(estimated),
-            style = AmountRowStyle.copy(fontWeight = weight),
-            textAlign = TextAlign.End,
-            modifier = Modifier.weight(1f)
-        )
-        Text(
-            text = diffText,
-            style = AmountRowStyle.copy(fontWeight = weight),
-            color = when {
-                diff == null || diff == 0.0 -> MaterialTheme.colorScheme.onSurface
-                else -> MaterialTheme.colorScheme.primary
-            },
-            textAlign = TextAlign.End,
-            modifier = Modifier.weight(1f)
-        )
+    } else {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = weight),
+                modifier = Modifier.weight(1.2f)
+            )
+            Text(
+                text = formatEur(estimated),
+                style = AmountRowStyle.copy(fontSize = MaterialTheme.typography.bodySmall.fontSize, fontWeight = weight),
+                textAlign = TextAlign.End,
+                softWrap = false,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = diffText,
+                style = AmountRowStyle.copy(fontSize = MaterialTheme.typography.bodySmall.fontSize, fontWeight = weight),
+                color = diffColor,
+                textAlign = TextAlign.End,
+                softWrap = false,
+                modifier = Modifier.weight(1f)
+            )
+        }
     }
 }
 
@@ -593,6 +682,7 @@ private fun SectionHeaderBar(title: String) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReceiptRow(
     item: ReceiptLineItem,
@@ -609,10 +699,13 @@ private fun ReceiptRow(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
                     text = item.label,
@@ -636,10 +729,11 @@ private fun ReceiptRow(
         }
         Spacer(modifier = Modifier.width(12.dp))
         Text(
-            text = if (negative) "−${formatEur(item.amount)}" else formatEur(item.amount),
+            text = if (negative && item.amount != 0.0) "−${formatEur(item.amount)}" else formatEur(item.amount),
             style = AmountRowStyle,
             color = MaterialTheme.colorScheme.onSurface,
-            textAlign = TextAlign.End
+            textAlign = TextAlign.End,
+            softWrap = false
         )
     }
 }
@@ -661,17 +755,21 @@ private fun TotalSubRow(label: String, amount: String) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
             )
+            Spacer(modifier = Modifier.width(8.dp))
             Text(
                 text = amount,
                 style = AmountRowStyle.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurface,
+                softWrap = false
             )
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NetSummaryBlock(
     label: String,
@@ -688,21 +786,25 @@ private fun NetSummaryBlock(
         Spacer(modifier = Modifier.height(1.dp))
         HorizontalDivider(thickness = 1.5.dp, color = MaterialTheme.colorScheme.onSurface)
         Spacer(modifier = Modifier.height(4.dp))
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Bottom
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier
+                    .alignByBaseline()
+                    .padding(end = 12.dp)
             )
             Text(
                 text = amount,
                 style = AmountHeroStyle,
                 color = MaterialTheme.colorScheme.onSurface,
-                textAlign = TextAlign.End
+                softWrap = false,
+                modifier = Modifier.alignByBaseline()
             )
         }
         Text(
@@ -714,7 +816,7 @@ private fun NetSummaryBlock(
 }
 
 @Composable
-private fun ErrorBox(
+internal fun ReceiptErrorBox(
     errors: List<String>,
     modifier: Modifier = Modifier
 ) {
@@ -754,6 +856,49 @@ private fun FullCalculationDetails(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+
+        // Retribuciones por días de alta (mes parcial o cambio de curso)
+        val hasMidMonthChange = state.profile.gradeDates.any {
+            it.startsWith(state.month) && it.length == 10 && !it.endsWith("-01")
+        }
+        if (calc.fixed.activeDays > 0 && (calc.fixed.activeDays != calc.fixed.days || hasMidMonthChange)) {
+            DetailBlockTitle("Retribuciones por días de alta")
+            payPeriodsLines(listOf(state.month), state.month, state.profile, state.overrides).forEach { line ->
+                Text(
+                    text = "• $line",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // Paga extra ponderada
+        if (calc.extra > 0.0 && state.overrides.extra == null) {
+            val accrualMonths = List(6) { i -> addMonth(state.month, i - 6) }
+            DetailBlockTitle("Paga extra estimada")
+            Text(
+                text = "De ${formatMonthLabel(accrualMonths.first())} a ${formatMonthLabel(accrualMonths.last())}, valorada al mes de cobro.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            payPeriodsLines(accrualMonths, state.month, state.profile, state.overrides).forEach { line ->
+                Text(
+                    text = "• $line",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // Compensación vacacional
+        if (state.vacation.enabled) {
+            DetailBlockTitle("Compensación vacacional")
+            Text(
+                text = "Media introducida ${formatEur(state.vacation.average)} × fracción ${formatNumber(state.vacation.fraction)} = ${formatEur(calc.vacation)}.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
 
         calc.annual?.let { annual ->
             DetailBlockTitle("Previsión anual (${state.month.take(4)})")
@@ -819,6 +964,17 @@ private fun FullCalculationDetails(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                part.solidarityAmounts.forEachIndexed { idx, amount ->
+                    if (amount > 0.0) {
+                        val base = part.solidarityBases.getOrNull(idx) ?: 0.0
+                        val rate = p.solidarityRates.getOrNull(idx) ?: 0.0
+                        Text(
+                            text = "  · Solidaridad tramo ${idx + 1}: base ${formatEur(base)} × ${formatNumber(rate)} % = ${formatEur(amount)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
             }
         } else {
             DetailBlockTitle("Cotizaciones a la Seguridad Social")
@@ -842,7 +998,11 @@ private fun FullCalculationDetails(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                row.source?.let { key ->
+                listOfNotNull(
+                    row.source?.let { it to "Tabla vigente" },
+                    row.specialRule?.let { it to "Regla días especiales" },
+                    row.projectionRule?.let { it to "Proyección +4,5 %" }
+                ).forEach { (key, prefix) ->
                     sourceByKey(key)?.let { src ->
                         TextButton(
                             onClick = { onOpenUrl(src.url) },
@@ -850,7 +1010,7 @@ private fun FullCalculationDetails(
                             modifier = Modifier.heightIn(min = 48.dp)
                         ) {
                             Text(
-                                text = "Ver fuente: ${src.title}",
+                                text = "$prefix: ${src.title}",
                                 style = MaterialTheme.typography.labelSmall
                             )
                         }
@@ -858,7 +1018,110 @@ private fun FullCalculationDetails(
                 }
             }
         }
+
+        val appliedRefs = collectAppliedSourceKeys(uiState, calc)
+        if (appliedRefs.isNotEmpty()) {
+            DetailBlockTitle("Fuentes aplicadas al recibo")
+            appliedRefs.forEach { key ->
+                sourceByKey(key)?.let { src ->
+                    TextButton(
+                        onClick = { onOpenUrl(src.url) },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = src.title,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    }
+                }
+            }
+        }
     }
+}
+
+private fun payPeriodsLines(
+    months: List<String>,
+    payMonth: String,
+    profile: Profile,
+    overrides: Overrides
+): List<String> {
+    val daysByGrade = LinkedHashMap<Int, Int>()
+    var totalDays = 0
+    for (m in months) {
+        val count = monthDays(m)
+        totalDays += count
+        for (day in 1..count) {
+            val date = "$m-${day.toString().padStart(2, '0')}"
+            if (!validDate(date)) continue
+            val g = gradeOn(date, profile)
+            if (g > 0) {
+                daysByGrade[g] = (daysByGrade[g] ?: 0) + 1
+            }
+        }
+    }
+    return daysByGrade.map { (grade, active) ->
+        val f = fixedAt("$payMonth-01", grade, overrides)
+        "R$grade: $active/$totalDays días × (${formatEur(f.salary)} sueldo + ${formatEur(f.training)} complemento)"
+    }
+}
+
+private fun collectAppliedSourceKeys(uiState: NominaUiState, calc: CalculationResult): Set<String> {
+    val state = uiState.state
+    val o = state.overrides
+    val refs = LinkedHashSet<String>()
+    if (calc.fixed.activeDays > 0) {
+        if (o.salary == null) {
+            refs.add("salary")
+            if (state.month >= "2027-01") {
+                refs.add("salary2027")
+                refs.add("estatutario")
+            }
+        }
+        if (o.training == null) {
+            refs.add(if (state.month >= "2027-01") "training" else "salary")
+        }
+    }
+    if (calc.extra > 0.0 && o.extra == null) {
+        refs.add("salary")
+        refs.add("residence")
+    }
+    if (state.vacation.enabled) {
+        refs.add("salary")
+    }
+    for (row in calc.rows) {
+        row.source?.let(refs::add)
+        row.specialRule?.let(refs::add)
+        row.projectionRule?.let {
+            refs.add(it)
+            refs.add("salary2027")
+        }
+    }
+    if (o.ss == null) {
+        refs.add("mirContract")
+        if (calc.parts.any { it.parameters.year == 2026 }) refs.add("ss")
+        if (calc.parts.any { it.parameters.year == 2027 }) {
+            refs.add("ss2027")
+            refs.add("ss")
+            refs.add("lgss")
+            refs.add("smi2027")
+        }
+        if (calc.parts.any { it.parameters.contributionDays < 30 }) {
+            refs.add("partialBases")
+        }
+    }
+    if (o.tax == null) {
+        refs.add(if (state.month >= "2027-01") "aeat2027" else "aeat")
+        refs.add("irpf")
+        if (state.month >= "2027-01") refs.add("tax2027")
+    }
+    return refs
 }
 
 @Composable
@@ -888,7 +1151,8 @@ private fun DetailLine(label: String, value: String) {
         Text(
             text = value,
             style = AmountRowStyle.copy(fontSize = MaterialTheme.typography.bodySmall.fontSize),
-            color = MaterialTheme.colorScheme.onSurface
+            color = MaterialTheme.colorScheme.onSurface,
+            softWrap = false
         )
     }
 }

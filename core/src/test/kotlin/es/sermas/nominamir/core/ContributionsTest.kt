@@ -192,6 +192,39 @@ class ContributionsTest {
         assertEquals(335.92, high.total, 0.0)
     }
 
+    @Test
+    fun incrementoConBaseCeroYDiasNulosNoCobraCuotaMinimaCompleta() {
+        val inc = contributionIncrement(
+            ContributionInput(
+                fixed = 0.0,
+                prorata = 0.0,
+                other = 0.0,
+                guards = 100.0,
+                year = 2026,
+                unemploymentRate = 1.6,
+                contributionDays = null,
+            ),
+        )
+        assertEquals(30, inc.before.parameters.contributionDays)
+        assertEquals(30, inc.after.parameters.contributionDays)
+        assertEquals(0.0, inc.total, 0.0)
+
+        val zero = contributionIncrement(
+            ContributionInput(
+                fixed = 0.0,
+                prorata = 0.0,
+                other = 0.0,
+                guards = 0.0,
+                year = 2026,
+                unemploymentRate = 1.6,
+                contributionDays = null,
+            ),
+        )
+        assertEquals(0, zero.before.parameters.contributionDays)
+        assertEquals(0, zero.after.parameters.contributionDays)
+        assertEquals(0.0, zero.total, 0.0)
+    }
+
     private fun assertThrowsIae(block: () -> Unit) {
         try {
             block()

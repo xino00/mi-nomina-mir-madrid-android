@@ -4,6 +4,7 @@ import kotlin.math.abs
 import kotlin.math.floor
 
 private const val F64_EPSILON = 2.220446049250313E-16
+internal const val EXACT_INT_LIMIT: Double = 4_503_599_627_370_496.0 // 2^52
 
 /**
  * Resultado estricto al interpretar una entrada decimal introducida por el usuario.
@@ -59,29 +60,51 @@ internal fun roundHalfAwayFromZero(value: Double): Double {
     return -(if (positive - f >= 0.5) f + 1.0 else f)
 }
 
+internal fun roundScaledUnits(value: Double): Double {
+    val scaled = abs(value) * 100.0
+    require(scaled.isFinite()) { "Importe no finito." }
+    val nudged = if (scaled < EXACT_INT_LIMIT) {
+        scaled + 4.0 * F64_EPSILON * maxOf(1.0, scaled)
+    } else {
+        scaled
+    }
+    return roundHalfAwayFromZero(nudged)
+}
+
 /**
  * Half-up simétrico a céntimos con paridad IEEE-754 respecto a `money.js` y `money.rs`.
  * La tolerancia relativa de 4 ULP corrige únicamente ruido binario alrededor de x.xx5
- * (p. ej. 1000.10 * 0.15 = 150.01499999999999 -> 150.02).
+ * (p. ej. 1000.10 * 0.15 = 150.01499999999999 -> 150.02), aplicándose solo por debajo
+ * de `2^52` para evitar deriva en magnitudes grandes.
  * No usar para la cuota fiscal intermedia: AEAT exige conservar su precisión.
  */
 fun round(value: Double): Double {
     require(value.isFinite()) { "Importe no finito." }
-    val scaled = abs(value) * 100.0
-    val rounded = roundHalfAwayFromZero(scaled + 4.0 * F64_EPSILON * maxOf(1.0, scaled)) / 100.0
+    val rounded = roundScaledUnits(value) / 100.0
     val signed = if (value < 0.0) -rounded else rounded
     return if (signed == 0.0) 0.0 else signed
 }
 
 /**
- * Versión sin excepción de [round]: devuelve `null` si el valor no es finito.
+ * Versión sin excepción de [round]: devuelve `null` si el valor o su escalado no son finitos.
  */
-fun roundChecked(value: Double): Double? = if (value.isFinite()) round(value) else null
+fun roundChecked(value: Double): Double? {
+    if (!value.isFinite()) return null
+    val scaled = abs(value) * 100.0
+    if (!scaled.isFinite()) return null
+    return round(value)
+}
 
 /**
- * Convierte un importe en euros a céntimos enteros mediante half-up simétrico.
+ * Convierte un importe en euros a céntimos enteros mediante half-up simétrico
+ * con la misma tolerancia IEEE-754 que [round].
  */
-fun toCents(value: Double): Long = roundHalfAwayFromZero(value * 100.0).toLong()
+fun toCents(value: Double): Long {
+    require(value.isFinite()) { "Importe no finito." }
+    val rounded = roundScaledUnits(value)
+    val signed = if (value < 0.0) -rounded else rounded
+    return signed.toLong()
+}
 
 /**
  * Comprueba que las partidas presentadas en el recibo, ya liquidadas a céntimos, concilian.

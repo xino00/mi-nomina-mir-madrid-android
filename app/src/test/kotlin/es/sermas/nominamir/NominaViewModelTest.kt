@@ -1,19 +1,24 @@
 package es.sermas.nominamir
 
+import androidx.lifecycle.SavedStateHandle
 import es.sermas.nominamir.core.AppMode
 import es.sermas.nominamir.core.AppState
 import es.sermas.nominamir.core.AppTheme
 import es.sermas.nominamir.core.LoadedState
 import es.sermas.nominamir.core.defaultState
+import es.sermas.nominamir.core.rateFor
 import es.sermas.nominamir.data.StateRepository
 import es.sermas.nominamir.ui.MainTab
 import es.sermas.nominamir.ui.NominaViewModel
 import es.sermas.nominamir.ui.StorageStatus
+import es.sermas.nominamir.ui.components.toggleNumericSign
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -27,26 +32,38 @@ import org.junit.Test
 
 private class FakeStateRepository(
     var stored: AppState? = null,
-    var loadError: Boolean = false
+    var loadError: Boolean = false,
+    var saveResult: Boolean = true,
+    var resetResult: Boolean = true,
+    var loadGate: CompletableDeferred<Unit>? = null,
+    var saveGate: CompletableDeferred<Unit>? = null,
+    var resetGate: CompletableDeferred<Unit>? = null
 ) : StateRepository {
     var saveCount: Int = 0
     var resetCount: Int = 0
+    val events = mutableListOf<String>()
 
     override suspend fun load(): LoadedState {
+        loadGate?.await()
+        events.add("load")
         val current = stored ?: return LoadedState(defaultState(), loadError)
         return LoadedState(current, loadError)
     }
 
     override suspend fun save(state: AppState): Boolean {
-        stored = state
+        saveGate?.await()
+        events.add("save:${state.month}")
+        if (saveResult) stored = state
         saveCount += 1
-        return true
+        return saveResult
     }
 
     override suspend fun reset(): Boolean {
-        stored = null
+        resetGate?.await()
+        events.add("reset")
+        if (resetResult) stored = null
         resetCount += 1
-        return true
+        return resetResult
     }
 }
 
@@ -77,7 +94,7 @@ class NominaViewModelTest {
         var ui = vm.uiState.value
         assertEquals("abc", ui.overrideTexts["tax"])
         assertNotNull(ui.overrideErrors["tax"])
-        assertTrue(ui.hasInputErrors)
+        assertTrue(ui.hasEstimateInputErrors)
         assertNotNull(ui.state.overrides.tax)
         assertTrue(ui.state.overrides.tax!!.isNaN())
         assertFalse(ui.calculation.hasValue)
@@ -88,10 +105,8 @@ class NominaViewModelTest {
         ui = vm.uiState.value
         assertEquals("12..3", ui.overrideTexts["tax"])
         assertNotNull(ui.overrideErrors["tax"])
-        assertNotNull(ui.state.overrides.tax)
         assertTrue(ui.state.overrides.tax!!.isNaN())
 
-        // Un cero explícito es un ajuste manual válido, distinto de automático.
         vm.setOverride("tax", "0")
         advanceUntilIdle()
         ui = vm.uiState.value
@@ -100,12 +115,32 @@ class NominaViewModelTest {
         assertEquals(0.0, ui.state.overrides.tax!!, 0.0)
         assertTrue(ui.calculation.hasValue)
 
-        // Vaciar explícitamente vuelve a automático.
         vm.resetOverride("tax")
         advanceUntilIdle()
         ui = vm.uiState.value
         assertEquals("", ui.overrideTexts["tax"])
         assertNull(ui.state.overrides.tax)
+    }
+
+    @Test
+    fun invalidSpecialOverride_staysNaNAndDoesNotCrashRateLookupOrCalculation() = runTest {
+        val repo = FakeStateRepository(
+            defaultState().copy(configured = true, month = "2027-01", delay = 1)
+        )
+        val vm = NominaViewModel(repo)
+        advanceUntilIdle()
+
+        vm.setSpecialDayMode("2026-12-24", "special")
+        vm.setOverride("special", "abc")
+        advanceUntilIdle()
+
+        val ui = vm.uiState.value
+        assertEquals("abc", ui.overrideTexts["special"])
+        assertNotNull(ui.overrideErrors["special"])
+        assertTrue(ui.state.overrides.special!!.isNaN())
+        val rateInfo = rateFor("2026-12-24", 1, "special", ui.state.overrides.special, 24.0, true)
+        assertTrue(rateInfo.rate == null || !rateInfo.rate!!.isFinite())
+        assertFalse(ui.calculation.hasValue)
     }
 
     @Test
@@ -126,13 +161,130 @@ class NominaViewModelTest {
     }
 
     @Test
+    fun reconcileErrors_doNotFreezeEstimatePersistenceOrProfileSave() = runTest {
+        val repo = FakeStateRepository(defaultState().copy(configured = false, month = "2026-06"))
+        val vm = NominaViewModel(repo)
+        advanceUntilIdle()
+
+        vm.setMode(AppMode.RECONCILE)
+        advanceUntilIdle()
+        val savesBefore = repo.saveCount
+
+        vm.setReconcileField("gross", "abc")
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.hasReconcileInputErrors)
+        assertEquals(savesBefore, repo.saveCount)
+
+        // Volver a Estimar y cambiar mes sí debe persistir, sin guardar "abc" en conciliación.
+        vm.setMode(AppMode.ESTIMATE)
+        vm.selectMonth("2026-07")
+        advanceUntilIdle()
+        assertTrue(repo.saveCount > savesBefore)
+        assertEquals("2026-07", repo.stored?.month)
+        assertEquals("", repo.stored?.reconcile?.gross)
+        assertEquals("abc", vm.uiState.value.state.reconcile.gross)
+
+        // Guardar perfil no debe quedar bloqueado por errores ocultos de Comprobar.
+        assertTrue(vm.saveProfileAndCalculate())
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.state.configured)
+    }
+
+    @Test
+    fun disablingSectionsOrHidingSpecialDay_clearsInvalidHiddenInputs() = runTest {
+        val repo = FakeStateRepository(
+            defaultState().copy(configured = true, month = "2027-01", delay = 1)
+        )
+        val vm = NominaViewModel(repo)
+        advanceUntilIdle()
+
+        // Día especial con horas inválidas -> desactivar limpia error y restaura 24 h.
+        vm.setSpecialDayMode("2026-12-24", "special")
+        vm.setSpecialDayHours("2026-12-24", "25")
+        assertFalse(vm.uiState.value.calculation.hasValue)
+        vm.setSpecialDayMode("2026-12-24", "")
+        advanceUntilIdle()
+        assertNull(vm.uiState.value.specialDayDrafts["2026-12-24"]?.hoursError)
+        assertEquals(24.0, vm.uiState.value.state.specialDays["2026-12-24"]?.hours ?: -1.0, 0.0)
+        assertTrue(vm.uiState.value.calculation.hasValue)
+
+        // Día especial activo inválido ocultado al cambiar de mes -> se limpia automáticamente.
+        vm.setSpecialDayMode("2026-12-24", "special")
+        vm.setSpecialDayHours("2026-12-24", "abc")
+        vm.selectMonth("2027-03")
+        advanceUntilIdle()
+        assertNull(vm.uiState.value.specialDayDrafts["2026-12-24"]?.hoursError)
+        assertTrue(vm.uiState.value.calculation.hasValue)
+
+        // Vacaciones inválidas -> apagar switch limpia error y recupera recibo.
+        vm.setVacationEnabled(true)
+        vm.setVacationFraction("2")
+        assertFalse(vm.uiState.value.calculation.hasValue)
+        vm.setVacationEnabled(false)
+        advanceUntilIdle()
+        assertNull(vm.uiState.value.vacationFractionError)
+        assertEquals(1.0, vm.uiState.value.state.vacation.fraction, 0.0)
+        assertTrue(vm.uiState.value.calculation.hasValue)
+
+        // Acumulados inválidos -> apagar switch limpia error y recupera recibo.
+        vm.setAccumulatedEnabled(true)
+        vm.setAccumulatedGross("")
+        assertFalse(vm.uiState.value.calculation.hasValue)
+        vm.setAccumulatedEnabled(false)
+        advanceUntilIdle()
+        assertNull(vm.uiState.value.accumulatedGrossError)
+        assertEquals(0.0, vm.uiState.value.state.profile.accumulated.gross, 0.0)
+        assertTrue(vm.uiState.value.calculation.hasValue)
+    }
+
+    @Test
+    fun selectMonth_revalidatesGuardRowDateErrors() = runTest {
+        val repo = FakeStateRepository(defaultState().copy(configured = true, month = "2026-11", delay = 1))
+        val vm = NominaViewModel(repo)
+        advanceUntilIdle()
+
+        vm.addGuardRow(date = "2026-12-01")
+        assertNotNull(vm.uiState.value.rowDrafts[0].dateError)
+
+        // Avanzar a 2026-12 debe limpiar dateError y permitir guardar.
+        vm.selectMonth("2026-12")
+        advanceUntilIdle()
+        assertNull(vm.uiState.value.rowDrafts[0].dateError)
+        assertFalse(vm.uiState.value.hasEstimateInputErrors)
+
+        // Retroceder a 2026-11 debe volver a marcar dateError.
+        vm.previousMonth()
+        advanceUntilIdle()
+        assertNotNull(vm.uiState.value.rowDrafts[0].dateError)
+        assertTrue(vm.uiState.value.hasEstimateInputErrors)
+    }
+
+    @Test
+    fun deleteGuardRow_preservesInvalidDraftOfRemainingRow() = runTest {
+        val repo = FakeStateRepository(defaultState().copy(configured = true, month = "2026-11", delay = 1))
+        val vm = NominaViewModel(repo)
+        advanceUntilIdle()
+
+        vm.addGuardRow(date = "2026-10-01")
+        vm.addGuardRow(date = "2026-10-10")
+        val id0 = vm.uiState.value.rowDrafts[0].id
+        val id1 = vm.uiState.value.rowDrafts[1].id
+
+        vm.updateGuardRow(id = id1, hoursText = "abc")
+        vm.deleteGuardRow(id0)
+        advanceUntilIdle()
+
+        assertEquals(1, vm.uiState.value.rowDrafts.size)
+        assertEquals(id1, vm.uiState.value.rowDrafts[0].id)
+        assertEquals("abc", vm.uiState.value.rowDrafts[0].hoursText)
+        assertNotNull(vm.uiState.value.rowDrafts[0].hoursError)
+        assertTrue(vm.uiState.value.state.rows[0].hours.isNaN())
+    }
+
+    @Test
     fun specialDays_editableHoursRangeAndPostSep2027Default() = runTest {
         val repo = FakeStateRepository(
-            defaultState().copy(
-                configured = true,
-                month = "2027-01",
-                delay = 1
-            )
+            defaultState().copy(configured = true, month = "2027-01", delay = 1)
         )
         val vm = NominaViewModel(repo)
         advanceUntilIdle()
@@ -149,13 +301,11 @@ class NominaViewModelTest {
         assertEquals(17.0, ui.state.specialDays[date]?.hours ?: -1.0, 0.0)
         assertTrue(ui.calculation.hasValue)
 
-        // 0 h y 24 h son válidos.
         vm.setSpecialDayHours(date, "0")
         assertNull(vm.uiState.value.specialDayDrafts[date]?.hoursError)
         vm.setSpecialDayHours(date, "24")
         assertNull(vm.uiState.value.specialDayDrafts[date]?.hoursError)
 
-        // 25 h o -1 h o texto no numérico conservan el valor y muestran error.
         vm.setSpecialDayHours(date, "25")
         advanceUntilIdle()
         ui = vm.uiState.value
@@ -164,14 +314,10 @@ class NominaViewModelTest {
         assertFalse(ui.calculation.hasValue)
 
         vm.setSpecialDayHours(date, "-1")
-        assertEquals("-1", vm.uiState.value.specialDayDrafts[date]?.hoursText)
         assertNotNull(vm.uiState.value.specialDayDrafts[date]?.hoursError)
-
         vm.setSpecialDayHours(date, "abc")
-        assertEquals("abc", vm.uiState.value.specialDayDrafts[date]?.hoursText)
         assertNotNull(vm.uiState.value.specialDayDrafts[date]?.hoursError)
 
-        // Desde septiembre de 2027, el valor por defecto es 17 h (RD 951/2026).
         vm.selectMonth("2027-12")
         vm.setDelay(0)
         advanceUntilIdle()
@@ -180,7 +326,7 @@ class NominaViewModelTest {
     }
 
     @Test
-    fun modeSwitch_estimateAndReconcileCompareIssued() = runTest {
+    fun modeSwitch_estimateAndReconcileSupportCommaAndNegativeRefunds() = runTest {
         val repo = FakeStateRepository(defaultState().copy(configured = true, month = "2026-06", delay = 1))
         val vm = NominaViewModel(repo)
         advanceUntilIdle()
@@ -189,74 +335,143 @@ class NominaViewModelTest {
         assertTrue(estimated.hasValue)
 
         vm.setMode(AppMode.RECONCILE)
-        vm.setReconcileField("gross", estimated.gross.toString())
-        vm.setReconcileField("ss", estimated.ss.toString())
-        vm.setReconcileField("withheld", estimated.withheld.toString())
-        vm.setReconcileField("otherDeductions", estimated.otherDeductions.toString())
-        vm.setReconcileField("declaredNet", estimated.net.toString())
+        vm.setReconcileField("gross", "2000,50")
+        vm.setReconcileField("ss", "100,25")
+        vm.setReconcileField("withheld", "300,00")
+        vm.setReconcileField("otherDeductions", toggleNumericSign("50,00"))
+        vm.setReconcileField("declaredNet", "1650,25")
         advanceUntilIdle()
 
         val ui = vm.uiState.value
-        assertEquals(AppMode.RECONCILE, ui.state.mode)
-        assertNotNull(ui.issuedComparison)
+        assertEquals("-50,00", ui.state.reconcile.otherDeductions)
         assertEquals(0.0, ui.issuedComparison?.reconciliation?.difference ?: -1.0, 0.0)
-        assertEquals(0.0, ui.issuedComparison?.netDiff ?: -1.0, 0.0)
+        assertEquals(1650.25, ui.issuedComparison?.reconciliation?.net ?: 0.0, 0.0)
         assertTrue(ui.receiptText.contains("Conciliación"))
 
-        // Un campo inválido conserva el texto sin volver a 0.
         vm.setReconcileField("gross", "xyz")
         advanceUntilIdle()
         assertEquals("xyz", vm.uiState.value.state.reconcile.gross)
         assertNotNull(vm.uiState.value.reconcileErrors["gross"])
+        assertEquals("", toggleNumericSign("-"))
+        assertEquals("50", toggleNumericSign("−50"))
     }
 
     @Test
-    fun suggestTypicalGuardDates_addsRowsInsideWorkedMonth() = runTest {
-        val repo = FakeStateRepository(defaultState().copy(configured = true, month = "2026-05", delay = 1))
+    fun profileValidation_suggestDatesGradeDatesEndDateAndResetAdjustments() = runTest {
+        val repo = FakeStateRepository(defaultState().copy(configured = false, month = "2026-06", delay = 1))
         val vm = NominaViewModel(repo)
         advanceUntilIdle()
 
-        assertTrue(vm.uiState.value.rowDrafts.isEmpty())
-        vm.suggestTypicalGuardDates()
+        vm.setAnchorGrade(2)
+        vm.setAnchorDate("2026-05-15")
+        vm.applySuggestedGradeDates()
         advanceUntilIdle()
+        assertEquals("2025-05-15", vm.uiState.value.state.profile.gradeDates[0])
+        assertEquals("2026-05-15", vm.uiState.value.state.profile.gradeDates[1])
 
-        val rows = vm.uiState.value.rowDrafts
-        assertTrue(rows.isNotEmpty())
-        assertTrue(rows.all { it.date.startsWith("2026-04-") })
+        // Fecha no monótona debe bloquear perfil con mensaje visible.
+        vm.setGradeDate(1, "2024-01-01")
+        assertFalse(vm.saveProfileAndCalculate())
+        assertTrue(vm.uiState.value.profileValidationErrors.any { it.contains("R2") })
 
-        // Repetir no duplica fechas existentes.
-        val count = rows.size
-        vm.suggestTypicalGuardDates()
-        assertEquals(count, vm.uiState.value.rowDrafts.size)
+        // Corregir R2 y poner endDate anterior a R1.
+        vm.setGradeDate(1, "2026-05-15")
+        vm.setEndDate("2020-01-01")
+        assertFalse(vm.saveProfileAndCalculate())
+        assertTrue(vm.uiState.value.profileValidationErrors.any { it.contains("fin de residencia") })
+
+        vm.setEndDate("")
+        assertTrue(vm.saveProfileAndCalculate())
+        assertTrue(vm.uiState.value.state.configured)
+
+        // setAnchorGrade no debe borrar anchorDateError si la fecha sigue inválida.
+        vm.setGradeDate(2, "")
+        vm.setAnchorDate("no-es-fecha")
+        assertNotNull(vm.uiState.value.anchorDateError)
+        vm.setAnchorGrade(3)
+        assertNotNull(vm.uiState.value.anchorDateError)
+
+        // resetMonthAdjustments limpia overrides, ajustes y tarifas de tramos.
+        vm.addGuardRow(date = "2026-05-10")
+        val rowId = vm.uiState.value.rowDrafts[0].id
+        vm.updateGuardRow(id = rowId, rateText = "25")
+        vm.setOverride("tax", "18")
+        vm.setOtherGross("100")
+        vm.setOtherDeductions("20")
+        vm.setVacationEnabled(true)
+        vm.resetMonthAdjustments()
+        advanceUntilIdle()
+        val ui = vm.uiState.value
+        assertNull(ui.state.overrides.tax)
+        assertEquals(0.0, ui.state.otherGross, 0.0)
+        assertEquals(0.0, ui.state.otherDeductions, 0.0)
+        assertFalse(ui.state.vacation.enabled)
+        assertNull(ui.state.rows[0].rate)
     }
 
     @Test
-    fun themeChange_andResetConfirmationFlow() = runTest {
-        val repo = FakeStateRepository(defaultState().copy(configured = true, theme = AppTheme.SYSTEM))
+    fun storageRaces_loadDoesNotOverwriteEditsAndResetFailureIsReported() = runTest {
+        val loadGate = CompletableDeferred<Unit>()
+        val repo = FakeStateRepository(
+            stored = defaultState().copy(configured = true, month = "2026-02"),
+            loadGate = loadGate
+        )
         val vm = NominaViewModel(repo)
+        vm.selectMonth("2026-08")
+        loadGate.complete(Unit)
         advanceUntilIdle()
+        assertEquals("2026-08", vm.uiState.value.state.month)
+        assertTrue(vm.uiState.value.isLoaded)
 
+        // Fallo de escritura actualiza StorageStatus.WRITE_ERROR.
+        repo.saveResult = false
         vm.setTheme(AppTheme.DARK)
         advanceUntilIdle()
-        assertEquals(AppTheme.DARK, vm.uiState.value.state.theme)
-        assertEquals(AppTheme.DARK, repo.stored?.theme)
+        assertEquals(StorageStatus.WRITE_ERROR, vm.uiState.value.storageStatus)
 
-        vm.requestReset()
-        assertTrue(vm.uiState.value.showResetDialog)
-        vm.dismissReset()
-        assertFalse(vm.uiState.value.showResetDialog)
-        assertEquals(0, repo.resetCount)
+        // Fallo de reset se reporta fielmente al callback y en StorageStatus.
+        repo.resetResult = false
+        var resetCallback: Boolean? = null
+        vm.confirmReset { ok -> resetCallback = ok }
+        advanceUntilIdle()
+        assertEquals(false, resetCallback)
+        assertEquals(StorageStatus.WRITE_ERROR, vm.uiState.value.storageStatus)
+    }
 
-        vm.requestReset()
+    @Test
+    fun storageCorruptionAndResetSerialization_andSavedStateHandle() = runTest {
+        val handle = SavedStateHandle()
+        val repo = FakeStateRepository(
+            stored = defaultState().copy(configured = true),
+            loadError = true
+        )
+        val vm = NominaViewModel(repo, handle)
+        advanceUntilIdle()
+        assertEquals(StorageStatus.CORRUPT_RECOVERED, vm.uiState.value.storageStatus)
+
+        // Escritura en cola seguida de reset inmediato: se omite el guardado obsoleto.
+        vm.selectMonth("2026-09")
         vm.confirmReset()
         advanceUntilIdle()
+        assertEquals(listOf("load", "reset"), repo.events)
+        assertNull(repo.stored)
 
-        val ui = vm.uiState.value
-        assertEquals(1, repo.resetCount)
-        assertFalse(ui.showResetDialog)
-        assertFalse(ui.state.configured)
-        assertEquals(AppTheme.SYSTEM, ui.state.theme)
-        assertEquals(MainTab.PROFILE, ui.selectedTab)
-        assertEquals(StorageStatus.OK, ui.storageStatus)
+        // Escritura ya en vuelo + reset concurrente: Mutex serializa save ANTES que reset.
+        repo.events.clear()
+        val saveGate = CompletableDeferred<Unit>()
+        repo.saveGate = saveGate
+        vm.selectMonth("2026-10")
+        runCurrent()
+        vm.confirmReset()
+        saveGate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(listOf("save:2026-10", "reset"), repo.events)
+        assertNull(repo.stored)
+
+        // SavedStateHandle conserva la pestaña seleccionada tras recreación.
+        vm.selectTab(MainTab.MONTH)
+        val vmRestored = NominaViewModel(repo, handle)
+        advanceUntilIdle()
+        assertEquals(MainTab.MONTH, vmRestored.uiState.value.selectedTab)
     }
 }

@@ -133,5 +133,48 @@ class ReceiptTest {
         assertEquals(est.net, model.net, 0.0)
         assertEquals(est.gross, model.gross, 0.0)
         assertTrue(model.badges.contains("Normativa publicada"))
+        assertTrue(model.earnings.all { !it.note.isNullOrBlank() })
+        assertTrue(model.deductions.all { !it.note.isNullOrBlank() })
+    }
+
+    @Test
+    fun declaredNetAdmiteHastaCuatroMillonesYBadgeManualSs() {
+        val rec = reconcileReceipt(
+            ReceiptInput(
+                gross = 1_000_000.0,
+                ss = 0.0,
+                withheld = 0.0,
+                otherDeductions = -1_000_000.0,
+                declaredNet = 2_000_000.0,
+            ),
+        )
+        assertTrue(rec.errors.isEmpty())
+        assertEquals(2_000_000.0, rec.net!!, 0.0)
+        assertEquals(0.0, rec.difference!!, 0.0)
+
+        val overLimit = reconcileReceipt(
+            ReceiptInput(
+                gross = 1_000_000.0,
+                ss = 0.0,
+                withheld = 0.0,
+                otherDeductions = -1_000_000.0,
+                declaredNet = 4_000_000.01,
+            ),
+        )
+        assertTrue(overLimit.errors.isNotEmpty())
+
+        val s27Manual = defaultState().copy(
+            configured = true,
+            month = "2027-01",
+            overrides = Overrides(ss = 200.0),
+            profile = defaultState().profile.copy(
+                gradeDates = listOf("2025-06-01", "2026-06-01", "2027-06-01", "2028-06-01", "2029-06-01"),
+            ),
+        )
+        val model = buildReceiptModel(calculate(s27Manual), s27Manual)
+        assertTrue("Provisional 2027" in model.badges)
+        assertTrue("Ajustes manuales" in model.badges)
+        assertTrue("SS provisional" !in model.badges)
+        assertEquals("Manual · cuota total", model.deductions.first().note)
     }
 }

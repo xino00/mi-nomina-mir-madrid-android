@@ -1,8 +1,11 @@
 package es.sermas.nominamir.ui
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.CreationExtras
 import es.sermas.nominamir.core.ALL_MONTHS
 import es.sermas.nominamir.core.AppMode
 import es.sermas.nominamir.core.AppState
@@ -14,8 +17,11 @@ import es.sermas.nominamir.core.GuardRowInput
 import es.sermas.nominamir.core.IssuedComparison
 import es.sermas.nominamir.core.ReceiptInput
 import es.sermas.nominamir.core.ReceiptModel
+import es.sermas.nominamir.core.ReconcileState
 import es.sermas.nominamir.core.SpecialDayEntry
 import es.sermas.nominamir.core.addMonth
+import es.sermas.nominamir.core.annualForecast
+import es.sermas.nominamir.core.buildReceiptModel
 import es.sermas.nominamir.core.calculate
 import es.sermas.nominamir.core.compareWithIssued
 import es.sermas.nominamir.core.daysInYearMonth
@@ -33,12 +39,13 @@ import es.sermas.nominamir.core.specialDaysIn
 import es.sermas.nominamir.core.suggestTypicalDates
 import es.sermas.nominamir.core.validDate
 import es.sermas.nominamir.core.validate
-import es.sermas.nominamir.core.buildReceiptModel
 import es.sermas.nominamir.data.StateRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.math.BigDecimal
 import kotlin.math.abs
 
@@ -105,34 +112,59 @@ data class NominaUiState(
     val specialDayDrafts: Map<String, SpecialDayDraft> = defaultSpecialDayDrafts(defaultState()),
     val rowDrafts: List<GuardRowDraft> = emptyList(),
     val reconcileErrors: Map<String, String> = emptyMap(),
+    val profileValidationErrors: List<String> = emptyList(),
     val anchorGrade: Int = 1,
     val anchorDate: String = "2026-01-01",
     val anchorDateError: String? = null,
     val gradeDateErrors: List<String?> = List(5) { null },
     val endDateError: String? = null
 ) {
-    val hasInputErrors: Boolean
-        get() = hoursLabourError != null ||
-            hoursHolidayError != null ||
-            otherGrossError != null ||
-            otherDeductionsError != null ||
-            vacationAverageError != null ||
-            vacationFractionError != null ||
-            overrideErrors.isNotEmpty() ||
-            forecastErrors.isNotEmpty() ||
-            accumulatedGrossError != null ||
-            accumulatedWithheldError != null ||
-            specialDayDrafts.values.any { it.hoursError != null } ||
-            rowDrafts.any { it.dateError != null || it.hoursError != null || it.rateError != null } ||
-            reconcileErrors.isNotEmpty() ||
-            gradeDateErrors.any { it != null } ||
-            endDateError != null
-
     val workedMonth: String?
         get() = if (isValidMonth(state.month)) addMonth(state.month, -state.delay) else null
 
     val visibleSpecialDates: List<String>
         get() = workedMonth?.let { specialDaysIn(it, state.profile) } ?: emptyList()
+
+    val hasEstimateInputErrors: Boolean
+        get() {
+            val visible = visibleSpecialDates.toSet()
+            val specialInvalid = specialDayDrafts.any { (date, draft) ->
+                date in visible && draft.mode.isNotEmpty() && draft.hoursError != null
+            }
+            val vacationInvalid = state.vacation.enabled &&
+                (vacationAverageError != null || vacationFractionError != null)
+            val accumulatedInvalid = state.profile.accumulated.enabled &&
+                (accumulatedGrossError != null || accumulatedWithheldError != null)
+            return hoursLabourError != null ||
+                hoursHolidayError != null ||
+                otherGrossError != null ||
+                otherDeductionsError != null ||
+                vacationInvalid ||
+                overrideErrors.isNotEmpty() ||
+                forecastErrors.isNotEmpty() ||
+                accumulatedInvalid ||
+                specialInvalid ||
+                rowDrafts.any { it.dateError != null || it.hoursError != null || it.rateError != null } ||
+                gradeDateErrors.any { it != null } ||
+                endDateError != null
+        }
+
+    val hasReconcileInputErrors: Boolean
+        get() = reconcileErrors.isNotEmpty()
+
+    val hasProfileInputErrors: Boolean
+        get() {
+            val accumulatedInvalid = state.profile.accumulated.enabled &&
+                (accumulatedGrossError != null || accumulatedWithheldError != null)
+            return gradeDateErrors.any { it != null } ||
+                endDateError != null ||
+                forecastErrors.isNotEmpty() ||
+                accumulatedInvalid ||
+                profileValidationErrors.isNotEmpty()
+        }
+
+    val hasInputErrors: Boolean
+        get() = hasEstimateInputErrors || hasReconcileInputErrors
 
     val canGoPreviousMonth: Boolean
         get() = ALL_MONTHS.indexOf(state.month) > 0
@@ -142,36 +174,89 @@ data class NominaUiState(
 }
 
 class NominaViewModel(
-    private val repository: StateRepository
+    private val repository: StateRepository,
+    private val savedStateHandle: SavedStateHandle = SavedStateHandle()
 ) : ViewModel() {
 
     private var nextRowId: Long = 1L
+    private val storageMutex = Mutex()
+    private var mutationVersion: Long = 0L
+    private var latestSaveVersion: Long = 0L
+    private var latestResetVersion: Long = 0L
+    private var lastValidReconcile: ReconcileState = defaultState().reconcile
 
-    private val _uiState = MutableStateFlow(buildUiStateFromAppState(defaultState(), isLoaded = false))
+    private val _uiState = MutableStateFlow(
+        buildUiStateFromAppState(
+            appState = defaultState(),
+            selectedTab = savedTab(),
+            showResetDialog = savedStateHandle[KEY_SHOW_RESET_DIALOG] ?: false,
+            isLoaded = false
+        ).let { base ->
+            val savedAnchorGrade = savedStateHandle.get<Int>(KEY_ANCHOR_GRADE)?.coerceIn(1, 5)
+            val savedAnchorDate = savedStateHandle.get<String>(KEY_ANCHOR_DATE)
+            base.copy(
+                anchorGrade = savedAnchorGrade ?: base.anchorGrade,
+                anchorDate = savedAnchorDate ?: base.anchorDate,
+                anchorDateError = validateOptionalDate(savedAnchorDate ?: base.anchorDate)
+            )
+        }
+    )
     val uiState: StateFlow<NominaUiState> = _uiState.asStateFlow()
 
     init {
         viewModelScope.launch {
-            val loaded = repository.load()
-            val status = if (loaded.error) StorageStatus.CORRUPT_RECOVERED else StorageStatus.OK
-            _uiState.value = buildUiStateFromAppState(
-                appState = loaded.state,
-                storageStatus = status,
-                selectedTab = _uiState.value.selectedTab,
-                isLoaded = true
-            )
+            val loaded = storageMutex.withLock {
+                repository.load()
+            }
+            // No pisar cambios que el usuario (o un test) ya haya hecho antes de terminar load().
+            if (mutationVersion == 0L) {
+                lastValidReconcile = loaded.state.reconcile
+                val status = if (loaded.error) StorageStatus.CORRUPT_RECOVERED else StorageStatus.OK
+                val rebuilt = buildUiStateFromAppState(
+                    appState = loaded.state,
+                    storageStatus = status,
+                    selectedTab = _uiState.value.selectedTab,
+                    showResetDialog = _uiState.value.showResetDialog,
+                    isLoaded = true
+                )
+                val savedAnchorGrade = savedStateHandle.get<Int>(KEY_ANCHOR_GRADE)?.coerceIn(1, 5)
+                val savedAnchorDate = savedStateHandle.get<String>(KEY_ANCHOR_DATE)
+                val restored = if (savedAnchorGrade != null || savedAnchorDate != null) {
+                    val date = savedAnchorDate ?: rebuilt.anchorDate
+                    rebuilt.copy(
+                        anchorGrade = savedAnchorGrade ?: rebuilt.anchorGrade,
+                        anchorDate = date,
+                        anchorDateError = validateOptionalDate(date)
+                    )
+                } else {
+                    rebuilt
+                }
+                _uiState.value = restored
+            } else {
+                _uiState.value = _uiState.value.copy(isLoaded = true)
+            }
         }
     }
 
     fun selectTab(tab: MainTab) {
+        savedStateHandle[KEY_SELECTED_TAB] = tab.name
         _uiState.value = _uiState.value.copy(selectedTab = tab)
     }
 
     fun selectMonth(month: String) {
         if (month !in ALL_MONTHS) return
         val current = _uiState.value
-        val updatedState = current.state.copy(month = month)
-        commit(current.copy(state = updatedState), persist = true)
+        val updatedStateBase = current.state.copy(month = month)
+        val (cleanState, cleanDrafts) = sanitizeHiddenSpecialDays(updatedStateBase, current.specialDayDrafts)
+        val revalidatedRows = revalidateRowDrafts(cleanState.rows, current.rowDrafts, month)
+        commit(
+            current.copy(
+                state = cleanState,
+                specialDayDrafts = cleanDrafts,
+                rowDrafts = revalidatedRows
+            ),
+            persist = true
+        )
     }
 
     fun previousMonth() {
@@ -192,7 +277,17 @@ class NominaViewModel(
     fun setDelay(delay: Int) {
         val coerced = delay.coerceIn(0, 2)
         val current = _uiState.value
-        commit(current.copy(state = current.state.copy(delay = coerced)), persist = true)
+        val updatedStateBase = current.state.copy(delay = coerced)
+        val (cleanState, cleanDrafts) = sanitizeHiddenSpecialDays(updatedStateBase, current.specialDayDrafts)
+        val revalidatedRows = revalidateRowDrafts(cleanState.rows, current.rowDrafts, cleanState.month)
+        commit(
+            current.copy(
+                state = cleanState,
+                specialDayDrafts = cleanDrafts,
+                rowDrafts = revalidatedRows
+            ),
+            persist = true
+        )
     }
 
     fun setProjectGuardIncrease2027(enabled: Boolean) {
@@ -235,16 +330,31 @@ class NominaViewModel(
 
     fun setSpecialDayMode(date: String, mode: String) {
         val current = _uiState.value
+        val defaultHours = defaultSpecialHours(date)
         val existingDraft = current.specialDayDrafts[date]
             ?: SpecialDayDraft(
                 date = date,
                 mode = "",
-                hoursText = formatDraftDouble(defaultSpecialHours(date))
+                hoursText = formatDraftDouble(defaultHours)
             )
         val existingEntry = current.state.specialDays[date]
-            ?: SpecialDayEntry(mode = "", hours = defaultSpecialHours(date))
-        val updatedDraft = existingDraft.copy(mode = mode)
-        val updatedEntry = existingEntry.copy(mode = mode)
+            ?: SpecialDayEntry(mode = "", hours = defaultHours)
+
+        val disabling = mode.isEmpty()
+        val hasInvalidHours = existingDraft.hoursError != null ||
+            !existingEntry.hours.isFinite() ||
+            existingEntry.hours < 0.0 ||
+            existingEntry.hours > 24.0
+        val nextHours = if (disabling && hasInvalidHours) defaultHours else existingEntry.hours
+        val nextHoursText = if (disabling && hasInvalidHours) formatDraftDouble(defaultHours) else existingDraft.hoursText
+        val nextHoursError = if (disabling) null else existingDraft.hoursError
+
+        val updatedDraft = existingDraft.copy(
+            mode = mode,
+            hoursText = nextHoursText,
+            hoursError = nextHoursError
+        )
+        val updatedEntry = existingEntry.copy(mode = mode, hours = nextHours)
         val nextDrafts = current.specialDayDrafts + (date to updatedDraft)
         val nextEntries = current.state.specialDays + (date to updatedEntry)
         commit(
@@ -252,7 +362,7 @@ class NominaViewModel(
                 specialDayDrafts = nextDrafts,
                 state = current.state.copy(specialDays = nextEntries)
             ),
-            persist = updatedDraft.hoursError == null
+            persist = nextHoursError == null
         )
     }
 
@@ -292,12 +402,14 @@ class NominaViewModel(
         if (current.rowDrafts.size >= 100 || !isValidMonth(current.state.month)) return
         val defaultWorked = addMonth(current.state.month, -current.state.delay)
         val rowDate = date ?: "$defaultWorked-01"
+        val dateErr = validateGuardRowDate(rowDate, current.state.month)
         val draft = GuardRowDraft(
             id = nextRowId++,
             date = rowDate,
             mode = mode,
             hoursText = "0",
-            rateText = ""
+            rateText = "",
+            dateError = dateErr
         )
         val input = GuardRowInput(date = rowDate, mode = mode, hours = 0.0, rate = null)
         commit(
@@ -305,7 +417,7 @@ class NominaViewModel(
                 rowDrafts = current.rowDrafts + draft,
                 state = current.state.copy(rows = current.state.rows + input)
             ),
-            persist = true
+            persist = dateErr == null
         )
     }
 
@@ -325,7 +437,8 @@ class NominaViewModel(
                     date = date,
                     mode = "locatedLabour",
                     hoursText = "0",
-                    rateText = ""
+                    rateText = "",
+                    dateError = validateGuardRowDate(date, current.state.month)
                 )
             )
             newInputs.add(
@@ -356,13 +469,7 @@ class NominaViewModel(
         val row = current.state.rows[idx]
 
         val nextDate = date ?: draft.date
-        val nextDateError = if (!validDate(nextDate)) {
-            "Fecha inválida (AAAA-MM-DD)."
-        } else if (nextDate.substring(0, 7) > current.state.month) {
-            "No puede ser posterior al mes de cobro."
-        } else {
-            null
-        }
+        val nextDateError = validateGuardRowDate(nextDate, current.state.month)
         val nextMode = mode ?: draft.mode
         val nextHoursText = hoursText ?: draft.hoursText
         val parsedHours = parseBoundedDecimal(nextHoursText, nullable = false, min = 0.0, max = 744.0, checkCents = false)
@@ -386,7 +493,10 @@ class NominaViewModel(
         )
         val nextDrafts = current.rowDrafts.toMutableList().apply { set(idx, updatedDraft) }
         val nextRows = current.state.rows.toMutableList().apply { set(idx, updatedRow) }
-        val rowHasError = nextDateError != null || parsedHours.error != null || parsedRate.error != null || modeLabel(nextMode) == null
+        val rowHasError = nextDateError != null ||
+            parsedHours.error != null ||
+            parsedRate.error != null ||
+            modeLabel(nextMode) == null
         commit(
             current.copy(
                 rowDrafts = nextDrafts,
@@ -483,12 +593,34 @@ class NominaViewModel(
 
     fun setVacationEnabled(enabled: Boolean) {
         val current = _uiState.value
-        commit(
-            current.copy(
-                state = current.state.copy(vacation = current.state.vacation.copy(enabled = enabled))
-            ),
-            persist = true
-        )
+        val v = current.state.vacation
+        if (!enabled) {
+            val badAvg = current.vacationAverageError != null || !v.average.isFinite() || v.average < 0.0 || v.average > 1_000_000.0
+            val badFrac = current.vacationFractionError != null || !v.fraction.isFinite() || v.fraction < 0.0 || v.fraction > 1.0
+            commit(
+                current.copy(
+                    vacationAverageText = if (badAvg) "0" else current.vacationAverageText,
+                    vacationAverageError = null,
+                    vacationFractionText = if (badFrac) "1" else current.vacationFractionText,
+                    vacationFractionError = null,
+                    state = current.state.copy(
+                        vacation = v.copy(
+                            enabled = false,
+                            average = if (badAvg) 0.0 else v.average,
+                            fraction = if (badFrac) 1.0 else v.fraction
+                        )
+                    )
+                ),
+                persist = true
+            )
+        } else {
+            commit(
+                current.copy(
+                    state = current.state.copy(vacation = v.copy(enabled = true))
+                ),
+                persist = true
+            )
+        }
     }
 
     fun setVacationAverage(text: String) {
@@ -562,7 +694,8 @@ class NominaViewModel(
     fun setReconcileField(field: String, text: String) {
         val current = _uiState.value
         val r = current.state.reconcile
-        val error = validateReconcileText(text)
+        val maxAbs = if (field == "declaredNet") 4_000_000.0 else 1_000_000.0
+        val error = validateReconcileText(text, maxAbs = maxAbs)
         val nextReconcile = when (field) {
             "gross" -> r.copy(gross = text)
             "ss" -> r.copy(ss = text)
@@ -573,6 +706,9 @@ class NominaViewModel(
         }
         val nextErrors = current.reconcileErrors.toMutableMap().apply {
             if (error != null) put(field, error) else remove(field)
+        }
+        if (nextErrors.isEmpty()) {
+            lastValidReconcile = nextReconcile
         }
         commit(
             current.copy(
@@ -585,9 +721,11 @@ class NominaViewModel(
 
     fun clearReconcileFields() {
         val current = _uiState.value
+        val empty = defaultState().reconcile
+        lastValidReconcile = empty
         commit(
             current.copy(
-                state = current.state.copy(reconcile = defaultState().reconcile),
+                state = current.state.copy(reconcile = empty),
                 reconcileErrors = emptyMap()
             ),
             persist = true
@@ -598,16 +736,22 @@ class NominaViewModel(
         val g = grade.coerceIn(1, 5)
         val current = _uiState.value
         val existingDate = current.state.profile.gradeDates.getOrNull(g - 1).orEmpty()
+        val nextAnchorDate = existingDate.ifEmpty { current.anchorDate }
+        savedStateHandle[KEY_ANCHOR_GRADE] = g
+        savedStateHandle[KEY_ANCHOR_DATE] = nextAnchorDate
         _uiState.value = current.copy(
             anchorGrade = g,
-            anchorDate = existingDate.ifEmpty { current.anchorDate },
-            anchorDateError = null
+            anchorDate = nextAnchorDate,
+            anchorDateError = validateOptionalDate(nextAnchorDate)
         )
     }
 
     fun setAnchorDate(date: String) {
-        val err = if (date.isNotEmpty() && !validDate(date)) "Fecha inválida (AAAA-MM-DD)." else null
-        _uiState.value = _uiState.value.copy(anchorDate = date, anchorDateError = err)
+        savedStateHandle[KEY_ANCHOR_DATE] = date
+        _uiState.value = _uiState.value.copy(
+            anchorDate = date,
+            anchorDateError = validateOptionalDate(date)
+        )
     }
 
     fun applySuggestedGradeDates() {
@@ -658,7 +802,7 @@ class NominaViewModel(
 
     fun setEndDate(date: String) {
         val current = _uiState.value
-        val error = if (date.isNotEmpty() && !validDate(date)) "Fecha inválida (AAAA-MM-DD)." else null
+        val error = validateOptionalDate(date)
         commit(
             current.copy(
                 endDateError = error,
@@ -738,16 +882,39 @@ class NominaViewModel(
     fun setAccumulatedEnabled(enabled: Boolean) {
         val current = _uiState.value
         val acc = current.state.profile.accumulated
-        commit(
-            current.copy(
-                state = current.state.copy(
-                    profile = current.state.profile.copy(
-                        accumulated = acc.copy(enabled = enabled)
+        if (!enabled) {
+            val badGross = current.accumulatedGrossError != null || !acc.gross.isFinite() || acc.gross < 0.0 || acc.gross > 1_000_000.0
+            val badWithheld = current.accumulatedWithheldError != null || !acc.withheld.isFinite() || acc.withheld < 0.0 || acc.withheld > 1_000_000.0
+            commit(
+                current.copy(
+                    accumulatedGrossText = if (badGross) "0" else current.accumulatedGrossText,
+                    accumulatedGrossError = null,
+                    accumulatedWithheldText = if (badWithheld) "0" else current.accumulatedWithheldText,
+                    accumulatedWithheldError = null,
+                    state = current.state.copy(
+                        profile = current.state.profile.copy(
+                            accumulated = acc.copy(
+                                enabled = false,
+                                gross = if (badGross) 0.0 else acc.gross,
+                                withheld = if (badWithheld) 0.0 else acc.withheld
+                            )
+                        )
                     )
-                )
-            ),
-            persist = true
-        )
+                ),
+                persist = true
+            )
+        } else {
+            commit(
+                current.copy(
+                    state = current.state.copy(
+                        profile = current.state.profile.copy(
+                            accumulated = acc.copy(enabled = true)
+                        )
+                    )
+                ),
+                persist = true
+            )
+        }
     }
 
     fun setAccumulatedYear(year: Int) {
@@ -804,18 +971,20 @@ class NominaViewModel(
     }
 
     fun saveProfileAndCalculate(): Boolean {
-        val current = _uiState.value
-        if (current.hasInputErrors || validate(current.state).isNotEmpty()) {
-            commit(current, persist = false)
+        val current = evaluate(_uiState.value)
+        // Errores ocultos de la pestaña Comprobar nunca bloquean guardar el Perfil.
+        if (current.hasProfileInputErrors) {
+            _uiState.value = current
             return false
         }
         val nextState = current.state.copy(configured = true)
+        savedStateHandle[KEY_SELECTED_TAB] = MainTab.RECEIPT.name
         commit(
             current.copy(
                 state = nextState,
                 selectedTab = MainTab.RECEIPT
             ),
-            persist = true
+            persist = !current.hasEstimateInputErrors
         )
         return true
     }
@@ -826,49 +995,132 @@ class NominaViewModel(
     }
 
     fun requestReset() {
+        savedStateHandle[KEY_SHOW_RESET_DIALOG] = true
         _uiState.value = _uiState.value.copy(showResetDialog = true)
     }
 
     fun dismissReset() {
+        savedStateHandle[KEY_SHOW_RESET_DIALOG] = false
         _uiState.value = _uiState.value.copy(showResetDialog = false)
     }
 
-    fun confirmReset() {
+    fun confirmReset(onComplete: ((Boolean) -> Unit)? = null) {
+        savedStateHandle[KEY_SHOW_RESET_DIALOG] = false
+        savedStateHandle[KEY_SELECTED_TAB] = MainTab.PROFILE.name
+        savedStateHandle.remove<Int>(KEY_ANCHOR_GRADE)
+        savedStateHandle.remove<String>(KEY_ANCHOR_DATE)
+
+        val resetVersion = ++mutationVersion
+        latestResetVersion = resetVersion
+        latestSaveVersion = resetVersion
+        val fresh = defaultState()
+        lastValidReconcile = fresh.reconcile
+        _uiState.value = buildUiStateFromAppState(
+            appState = fresh,
+            storageStatus = _uiState.value.storageStatus,
+            selectedTab = MainTab.PROFILE,
+            showResetDialog = false,
+            isLoaded = true
+        )
+
         viewModelScope.launch {
-            val ok = repository.reset()
-            val fresh = defaultState()
-            _uiState.value = buildUiStateFromAppState(
-                appState = fresh,
-                storageStatus = if (ok) StorageStatus.OK else StorageStatus.WRITE_ERROR,
-                selectedTab = MainTab.PROFILE,
-                isLoaded = true
-            )
+            val ok = storageMutex.withLock {
+                repository.reset()
+            }
+            if (resetVersion >= latestResetVersion && mutationVersion == resetVersion) {
+                _uiState.value = _uiState.value.copy(
+                    storageStatus = if (ok) StorageStatus.OK else StorageStatus.WRITE_ERROR
+                )
+            }
+            onComplete?.invoke(ok)
         }
     }
 
     private fun commit(draft: NominaUiState, persist: Boolean) {
         val evaluated = evaluate(draft)
         _uiState.value = evaluated
-        if (persist && !evaluated.hasInputErrors && validate(evaluated.state).isEmpty()) {
-            viewModelScope.launch {
-                val ok = repository.save(evaluated.state)
-                val nextStatus = when {
-                    !ok -> StorageStatus.WRITE_ERROR
-                    _uiState.value.storageStatus == StorageStatus.WRITE_ERROR -> StorageStatus.OK
-                    _uiState.value.storageStatus == StorageStatus.CORRUPT_RECOVERED -> StorageStatus.OK
-                    else -> _uiState.value.storageStatus
+
+        if (!persist) return
+
+        // Sanitizar estado a persistir: nunca escribir Double.NaN ni campos de conciliación inválidos.
+        val stateToSave = if (evaluated.hasReconcileInputErrors) {
+            evaluated.state.copy(reconcile = lastValidReconcile)
+        } else {
+            evaluated.state
+        }
+
+        if (evaluated.hasEstimateInputErrors || validate(stateToSave).isNotEmpty()) {
+            return
+        }
+
+        val saveVersion = ++mutationVersion
+        latestSaveVersion = saveVersion
+        viewModelScope.launch {
+            val ok = storageMutex.withLock {
+                if (saveVersion < latestSaveVersion || saveVersion < latestResetVersion) {
+                    return@withLock null
                 }
-                if (nextStatus != _uiState.value.storageStatus) {
+                repository.save(stateToSave)
+            } ?: return@launch
+
+            if (saveVersion == latestSaveVersion && saveVersion >= latestResetVersion) {
+                val nextStatus = if (ok) StorageStatus.OK else StorageStatus.WRITE_ERROR
+                if (_uiState.value.storageStatus != nextStatus) {
                     _uiState.value = _uiState.value.copy(storageStatus = nextStatus)
                 }
             }
         }
     }
 
+    private fun sanitizeHiddenSpecialDays(
+        state: AppState,
+        drafts: Map<String, SpecialDayDraft>
+    ): Pair<AppState, Map<String, SpecialDayDraft>> {
+        val visible = if (isValidMonth(state.month)) {
+            specialDaysIn(addMonth(state.month, -state.delay), state.profile).toSet()
+        } else {
+            emptySet()
+        }
+        val nextEntries = state.specialDays.toMutableMap()
+        val nextDrafts = drafts.toMutableMap()
+        for ((date, entry) in state.specialDays) {
+            if (date in visible) continue
+            val draft = nextDrafts[date]
+            val invalid = draft?.hoursError != null ||
+                !entry.hours.isFinite() ||
+                entry.hours < 0.0 ||
+                entry.hours > 24.0
+            if (invalid) {
+                val defHours = defaultSpecialHours(date)
+                nextEntries[date] = entry.copy(hours = defHours)
+                nextDrafts[date] = (draft ?: SpecialDayDraft(date, entry.mode, "")).copy(
+                    hoursText = formatDraftDouble(defHours),
+                    hoursError = null
+                )
+            }
+        }
+        return state.copy(specialDays = nextEntries) to nextDrafts
+    }
+
+    private fun revalidateRowDrafts(
+        rows: List<GuardRowInput>,
+        drafts: List<GuardRowDraft>,
+        month: String
+    ): List<GuardRowDraft> = drafts.mapIndexed { idx, draft ->
+        val date = rows.getOrNull(idx)?.date ?: draft.date
+        draft.copy(dateError = validateGuardRowDate(date, month))
+    }
+
+    private fun savedTab(): MainTab {
+        val raw = savedStateHandle.get<String>(KEY_SELECTED_TAB) ?: return MainTab.RECEIPT
+        return MainTab.entries.firstOrNull { it.name == raw } ?: MainTab.RECEIPT
+    }
+
     private fun buildUiStateFromAppState(
         appState: AppState,
         storageStatus: StorageStatus = StorageStatus.OK,
         selectedTab: MainTab = MainTab.RECEIPT,
+        showResetDialog: Boolean = false,
         isLoaded: Boolean
     ): NominaUiState {
         val anchorGrade = if (isValidMonth(appState.month)) {
@@ -877,43 +1129,136 @@ class NominaViewModel(
             1
         }
         val anchorDate = appState.profile.gradeDates.getOrNull(anchorGrade - 1).orEmpty()
+
+        val hoursLabourText = formatDraftDouble(appState.hours.labour)
+        val hoursHolidayText = formatDraftDouble(appState.hours.holiday)
+        val otherGrossText = formatDraftDouble(appState.otherGross)
+        val otherDeductionsText = formatDraftDouble(appState.otherDeductions)
+        val vacationAverageText = formatDraftDouble(appState.vacation.average)
+        val vacationFractionText = formatDraftDouble(appState.vacation.fraction)
+        val accGrossText = formatDraftDouble(appState.profile.accumulated.gross)
+        val accWithheldText = formatDraftDouble(appState.profile.accumulated.withheld)
+
+        val overrideTexts = defaultOverrideTexts(appState)
+        val overrideErrors = buildMap {
+            for (key in OVERRIDE_KEYS) {
+                val text = overrideTexts[key].orEmpty()
+                val max = if (key == "tax") 100.0 else 1_000_000.0
+                parseBoundedDecimal(text, nullable = true, min = 0.0, max = max, checkCents = key in CENTS_OVERRIDE_KEYS)
+                    .error?.let { put(key, it) }
+            }
+        }
+
+        val forecastTexts = defaultForecastTexts(appState)
+        val forecastErrors = buildMap {
+            for (key in FORECAST_KEYS) {
+                val text = forecastTexts[key].orEmpty()
+                val nullable = key == "grossOverride" || key == "ssOverride"
+                parseBoundedDecimal(text, nullable = nullable, min = 0.0, max = 1_000_000.0, checkCents = key in CENTS_FORECAST_KEYS)
+                    .error?.let { put(key, it) }
+            }
+        }
+
+        val specialDayDrafts = appState.specialDays.mapValues { (date, entry) ->
+            val hText = formatDraftDouble(entry.hours)
+            val err = if (entry.mode.isNotEmpty()) {
+                parseBoundedDecimal(
+                    text = hText,
+                    nullable = false,
+                    min = 0.0,
+                    max = 24.0,
+                    checkCents = false,
+                    rangeHint = "Entre 0 y 24 horas."
+                ).error
+            } else {
+                null
+            }
+            SpecialDayDraft(date = date, mode = entry.mode, hoursText = hText, hoursError = err)
+        }
+
         val rowDrafts = appState.rows.map { row ->
+            val hText = formatDraftDouble(row.hours)
+            val rText = row.rate?.let(::formatDraftDouble).orEmpty()
             GuardRowDraft(
                 id = nextRowId++,
                 date = row.date,
                 mode = row.mode,
-                hoursText = formatDraftDouble(row.hours),
-                rateText = row.rate?.let(::formatDraftDouble).orEmpty()
+                hoursText = hText,
+                rateText = rText,
+                dateError = validateGuardRowDate(row.date, appState.month),
+                hoursError = parseBoundedDecimal(hText, nullable = false, min = 0.0, max = 744.0, checkCents = false).error,
+                rateError = parseBoundedDecimal(rText, nullable = true, min = 0.0, max = 1_000_000.0, checkCents = false).error
             )
         }
+
         val reconcileErrors = buildMap {
             val r = appState.reconcile
-            validateReconcileText(r.gross)?.let { put("gross", it) }
-            validateReconcileText(r.ss)?.let { put("ss", it) }
-            validateReconcileText(r.withheld)?.let { put("withheld", it) }
-            validateReconcileText(r.otherDeductions)?.let { put("otherDeductions", it) }
-            validateReconcileText(r.declaredNet)?.let { put("declaredNet", it) }
+            validateReconcileText(r.gross, maxAbs = 1_000_000.0)?.let { put("gross", it) }
+            validateReconcileText(r.ss, maxAbs = 1_000_000.0)?.let { put("ss", it) }
+            validateReconcileText(r.withheld, maxAbs = 1_000_000.0)?.let { put("withheld", it) }
+            validateReconcileText(r.otherDeductions, maxAbs = 1_000_000.0)?.let { put("otherDeductions", it) }
+            validateReconcileText(r.declaredNet, maxAbs = 4_000_000.0)?.let { put("declaredNet", it) }
         }
+
+        val gradeDateErrors = List(5) { idx ->
+            val date = appState.profile.gradeDates.getOrNull(idx).orEmpty()
+            when {
+                idx == 0 && !validDate(date) -> "Inicio de R1 obligatorio (AAAA-MM-DD)."
+                date.isNotEmpty() && !validDate(date) -> "Fecha inválida (AAAA-MM-DD)."
+                else -> null
+            }
+        }
+
         val base = NominaUiState(
             state = appState,
             selectedTab = selectedTab,
             storageStatus = storageStatus,
+            showResetDialog = showResetDialog,
             isLoaded = isLoaded,
-            hoursLabourText = formatDraftDouble(appState.hours.labour),
-            hoursHolidayText = formatDraftDouble(appState.hours.holiday),
-            otherGrossText = formatDraftDouble(appState.otherGross),
-            otherDeductionsText = formatDraftDouble(appState.otherDeductions),
-            vacationAverageText = formatDraftDouble(appState.vacation.average),
-            vacationFractionText = formatDraftDouble(appState.vacation.fraction),
-            overrideTexts = defaultOverrideTexts(appState),
-            forecastTexts = defaultForecastTexts(appState),
-            accumulatedGrossText = formatDraftDouble(appState.profile.accumulated.gross),
-            accumulatedWithheldText = formatDraftDouble(appState.profile.accumulated.withheld),
-            specialDayDrafts = defaultSpecialDayDrafts(appState),
+            hoursLabourText = hoursLabourText,
+            hoursLabourError = parseBoundedDecimal(hoursLabourText, false, 0.0, 744.0, false).error,
+            hoursHolidayText = hoursHolidayText,
+            hoursHolidayError = parseBoundedDecimal(hoursHolidayText, false, 0.0, 744.0, false).error,
+            otherGrossText = otherGrossText,
+            otherGrossError = parseBoundedDecimal(otherGrossText, false, 0.0, 1_000_000.0, true).error,
+            otherDeductionsText = otherDeductionsText,
+            otherDeductionsError = parseBoundedDecimal(otherDeductionsText, false, 0.0, 1_000_000.0, true).error,
+            vacationAverageText = vacationAverageText,
+            vacationAverageError = if (appState.vacation.enabled) {
+                parseBoundedDecimal(vacationAverageText, false, 0.0, 1_000_000.0, true).error
+            } else {
+                null
+            },
+            vacationFractionText = vacationFractionText,
+            vacationFractionError = if (appState.vacation.enabled) {
+                parseBoundedDecimal(vacationFractionText, false, 0.0, 1.0, false, "Entre 0 y 1.").error
+            } else {
+                null
+            },
+            overrideTexts = overrideTexts,
+            overrideErrors = overrideErrors,
+            forecastTexts = forecastTexts,
+            forecastErrors = forecastErrors,
+            accumulatedGrossText = accGrossText,
+            accumulatedGrossError = if (appState.profile.accumulated.enabled) {
+                parseBoundedDecimal(accGrossText, false, 0.0, 1_000_000.0, true).error
+            } else {
+                null
+            },
+            accumulatedWithheldText = accWithheldText,
+            accumulatedWithheldError = if (appState.profile.accumulated.enabled) {
+                parseBoundedDecimal(accWithheldText, false, 0.0, 1_000_000.0, true).error
+            } else {
+                null
+            },
+            specialDayDrafts = specialDayDrafts,
             rowDrafts = rowDrafts,
             reconcileErrors = reconcileErrors,
             anchorGrade = anchorGrade,
-            anchorDate = anchorDate
+            anchorDate = anchorDate,
+            anchorDateError = validateOptionalDate(anchorDate),
+            gradeDateErrors = gradeDateErrors,
+            endDateError = validateOptionalDate(appState.profile.endDate)
         )
         return evaluate(base)
     }
@@ -939,25 +1284,37 @@ class NominaViewModel(
             }
             AppMode.RECONCILE -> buildReconcileText(receiptInput)
         }
+        val profileErrors = validateProfile(ui.state)
         return ui.copy(
             calculation = calc,
             receiptModel = model,
             issuedComparison = comparison,
-            receiptText = text
+            receiptText = text,
+            profileValidationErrors = profileErrors
         )
     }
 
     class Factory(private val repository: StateRepository) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+        override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
             require(modelClass.isAssignableFrom(NominaViewModel::class.java)) {
                 "Clase ViewModel no admitida: ${modelClass.name}"
             }
-            return NominaViewModel(repository) as T
+            val handle = try {
+                extras.createSavedStateHandle()
+            } catch (_: Exception) {
+                SavedStateHandle()
+            }
+            return NominaViewModel(repository, handle) as T
         }
     }
 
     companion object {
+        private const val KEY_SELECTED_TAB = "selected_tab"
+        private const val KEY_SHOW_RESET_DIALOG = "show_reset_dialog"
+        private const val KEY_ANCHOR_GRADE = "anchor_grade"
+        private const val KEY_ANCHOR_DATE = "anchor_date"
+
         val OVERRIDE_KEYS = listOf(
             "tax", "ss", "salary", "training", "extra", "prorata",
             "labour", "holiday", "special", "locatedSpecial"
@@ -995,7 +1352,7 @@ private fun parseBoundedDecimal(
         is DecimalParse.Valid -> {
             val v = parsed.value
             when {
-                v < min || v > max -> ParsedDecimal(
+                !v.isFinite() || v < min || v > max -> ParsedDecimal(
                     value = v,
                     error = rangeHint ?: "Debe estar entre ${formatDraftDouble(min)} y ${formatDraftDouble(max)}."
                 )
@@ -1009,14 +1366,84 @@ private fun parseBoundedDecimal(
     }
 }
 
-private fun validateReconcileText(text: String): String? {
+private fun validateOptionalDate(date: String): String? =
+    if (date.isNotEmpty() && !validDate(date)) "Fecha inválida (AAAA-MM-DD)." else null
+
+private fun validateGuardRowDate(date: String, payMonth: String): String? = when {
+    !validDate(date) -> "Fecha inválida (AAAA-MM-DD)."
+    isValidMonth(payMonth) && date.substring(0, 7) > payMonth -> "No puede ser posterior al mes de cobro."
+    else -> null
+}
+
+private fun validateProfile(state: AppState): List<String> {
+    val errors = mutableListOf<String>()
+    val dates = state.profile.gradeDates
+    if (dates.size != 5 || !validDate(dates[0])) {
+        errors.add("La fecha de inicio de R1 es obligatoria (AAAA-MM-DD).")
+    } else {
+        var previous = dates[0]
+        var sawEmpty = false
+        for (i in 1..4) {
+            val d = dates[i]
+            if (d.isEmpty()) {
+                sawEmpty = true
+                continue
+            }
+            if (!validDate(d)) {
+                errors.add("La fecha de inicio de R${i + 1} no es válida (AAAA-MM-DD).")
+                continue
+            }
+            if (sawEmpty) {
+                errors.add("No dejes huecos intermedios entre cursos (R1–R5).")
+            }
+            if (d <= previous) {
+                errors.add("La fecha de inicio de R${i + 1} debe ser posterior a la del curso anterior.")
+            }
+            previous = d
+        }
+        val end = state.profile.endDate
+        if (end.isNotEmpty()) {
+            if (!validDate(end)) {
+                errors.add("La fecha de fin de residencia no es válida (AAAA-MM-DD).")
+            } else if (end < dates[0]) {
+                errors.add("El fin de residencia no puede ser anterior al inicio de R1.")
+            }
+        }
+    }
+
+    val acc = state.profile.accumulated
+    if (acc.enabled) {
+        if (isValidMonth(state.month) && acc.year != (state.month.substring(0, 4).toIntOrNull() ?: 0)) {
+            errors.add("Los acumulados pertenecen a otro año distinto del mes seleccionado.")
+        }
+        if (acc.gross.isFinite() && acc.withheld.isFinite() && acc.withheld > acc.gross) {
+            errors.add("El IRPF retenido acumulado no puede superar el bruto ya cobrado.")
+        }
+        if (dates.size == 5 && validDate(dates[0]) && acc.gross.isFinite()) {
+            val annual = try {
+                annualForecast(state)
+            } catch (_: Exception) {
+                null
+            }
+            if (annual != null && annual.gross.isFinite() && acc.gross >= annual.gross) {
+                errors.add("El bruto acumulado iguala o supera la previsión anual de bruto.")
+            }
+        }
+    }
+    return errors.distinct()
+}
+
+private fun validateReconcileText(text: String, maxAbs: Double): String? {
     return when (val parsed = parseDecimal(text)) {
         DecimalParse.Empty -> null
         DecimalParse.Invalid -> "Número no válido. Usa coma o punto decimal."
         is DecimalParse.Valid -> {
             val v = parsed.value
             when {
-                abs(v) > 1_000_000.0 -> "Admite importes entre −1.000.000 y 1.000.000 €."
+                !v.isFinite() || abs(v) > maxAbs -> {
+                    val limit = if (maxAbs >= 4_000_000.0) "4.000.000" else "1.000.000"
+                    "Admite importes entre −$limit y $limit €."
+                }
                 round(v) != v -> "Admite hasta dos decimales."
                 else -> null
             }

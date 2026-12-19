@@ -1,8 +1,11 @@
 package es.sermas.nominamir.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -35,14 +39,25 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import es.sermas.nominamir.R
 import es.sermas.nominamir.core.ALL_MONTHS
 import es.sermas.nominamir.core.AppMode
+import es.sermas.nominamir.core.DecimalParse
 import es.sermas.nominamir.core.GuardTiming
 import es.sermas.nominamir.core.ROW_MODES
 import es.sermas.nominamir.core.SPECIAL_MODES
@@ -59,7 +74,6 @@ import es.sermas.nominamir.core.round
 import es.sermas.nominamir.core.specialDayLabel
 import es.sermas.nominamir.core.specialDayName
 import es.sermas.nominamir.core.weekdayEs
-import es.sermas.nominamir.core.DecimalParse
 import es.sermas.nominamir.ui.GuardRowDraft
 import es.sermas.nominamir.ui.NominaUiState
 import es.sermas.nominamir.ui.NominaViewModel
@@ -75,9 +89,9 @@ fun MonthScreen(
     uiState: NominaUiState,
     viewModel: NominaViewModel,
     modifier: Modifier = Modifier,
+    scrollState: ScrollState = rememberScrollState(),
     contentPadding: PaddingValues = PaddingValues(16.dp)
 ) {
-    val scrollState = rememberScrollState()
     val state = uiState.state
 
     Column(
@@ -101,7 +115,8 @@ fun MonthScreen(
                     ) {
                         Text(
                             text = if (mode == AppMode.ESTIMATE) "Estimar" else "Comprobar",
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -203,16 +218,22 @@ private fun OrdinaryHoursCard(
     fun rateHint(mode: String): String {
         if (activeWorked == null || effDate == null) return "Tarifa pendiente"
         if (activeWorked.grades.size > 1) return "Cambio de curso: usa guardias por fecha"
+        val manual = state.overrides.byMode(mode)
+        if (manual != null && !manual.isFinite()) return "Tarifa manual no válida"
         val info = rateFor(
             date = effDate,
             grade = grade,
             mode = mode,
-            manual = state.overrides.byMode(mode),
+            manual = manual,
             hours = 0.0,
             projectGuardIncrease2027 = state.projectGuardIncrease2027
         )
-        return info.rate?.let { "${formatNumber(it)} €/h · R$grade · ${info.status}" }
-            ?: "Tarifa pendiente"
+        val rate = info.rate
+        return if (rate != null && rate.isFinite()) {
+            "${formatNumber(rate)} €/h · R$grade · ${info.status}"
+        } else {
+            "Tarifa pendiente"
+        }
     }
 
     SectionCard(
@@ -245,16 +266,54 @@ private fun SpecialDaysCard(
 ) {
     val state = uiState.state
     val worked = uiState.workedMonth ?: return
-    val hasMissingRate = uiState.visibleSpecialDates.any { date ->
-        SPECIAL_MODES.any { mode ->
-            rateFor(
-                date = date,
-                grade = gradeOn(date, state.profile),
-                mode = mode,
-                manual = state.overrides.byMode(mode),
-                hours = defaultSpecialHours(date),
-                projectGuardIncrease2027 = state.projectGuardIncrease2027
-            ).rate == null
+    val tableMissing = uiState.visibleSpecialDates.any { date ->
+        SPECIAL_MODES.all { mode ->
+            val manual = state.overrides.byMode(mode)
+            if (manual != null && !manual.isFinite()) {
+                false
+            } else {
+                rateFor(
+                    date = date,
+                    grade = gradeOn(date, state.profile),
+                    mode = mode,
+                    manual = manual,
+                    hours = defaultSpecialHours(date),
+                    projectGuardIncrease2027 = state.projectGuardIncrease2027
+                ).rate == null
+            }
+        }
+    }
+    val chosenMissing = uiState.visibleSpecialDates.any { date ->
+        val mode = uiState.specialDayDrafts[date]?.mode.orEmpty()
+        if (mode.isEmpty()) {
+            false
+        } else {
+            val manual = state.overrides.byMode(mode)
+            if (manual != null && !manual.isFinite()) {
+                true
+            } else {
+                rateFor(
+                    date = date,
+                    grade = gradeOn(date, state.profile),
+                    mode = mode,
+                    manual = manual,
+                    hours = defaultSpecialHours(date),
+                    projectGuardIncrease2027 = state.projectGuardIncrease2027
+                ).rate == null
+            }
+        }
+    }
+    var ratesExpanded by rememberSaveable {
+        mutableStateOf(
+            tableMissing ||
+                chosenMissing ||
+                state.overrides.special != null ||
+                state.overrides.locatedSpecial != null
+        )
+    }
+    LaunchedEffect(worked, tableMissing, chosenMissing) {
+        if (tableMissing || chosenMissing) {
+            ratesExpanded = true
         }
     }
 
@@ -263,115 +322,141 @@ private fun SpecialDaysCard(
         subtitle = "Al doble de la hora festiva (localizada a la mitad). Por defecto 24 h (17 h desde septiembre de 2027 por el RD 951/2026), editable de 0 a 24 h. No sumes estas horas a las casillas anteriores."
     ) {
         uiState.visibleSpecialDates.forEachIndexed { index, date ->
-            if (index > 0) {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            }
-            val draft = uiState.specialDayDrafts[date]
-            val mode = draft?.mode.orEmpty()
-            val enabled = mode.isNotEmpty()
-            val defaultHours = defaultSpecialHours(date)
-            val mmdd = date.substring(5)
-            val name = specialDayName(mmdd) ?: "Día especial"
-            val grade = gradeOn(date, state.profile)
+            key(date) {
+                if (index > 0) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+                val draft = uiState.specialDayDrafts[date]
+                val mode = draft?.mode.orEmpty()
+                val enabled = mode.isNotEmpty()
+                val defaultHours = defaultSpecialHours(date)
+                val mmdd = date.substring(5)
+                val name = specialDayName(mmdd) ?: "Día especial"
+                val grade = gradeOn(date, state.profile)
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = name,
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = name,
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                            Text(
+                                text = "${weekdayEs(date).replaceFirstChar { it.uppercaseChar() }}, ${specialDayLabel(date)} de ${date.take(4)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = enabled,
+                            onCheckedChange = { checked ->
+                                viewModel.setSpecialDayMode(
+                                    date = date,
+                                    mode = if (checked) "special" else ""
+                                )
+                            },
+                            modifier = Modifier.semantics {
+                                contentDescription = "Activar guardia en $name"
+                            }
                         )
+                    }
+
+                    if (enabled) {
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            listOf("special" to "Presencial", "locatedSpecial" to "Localizada")
+                                .forEachIndexed { btnIndex, (keyMode, label) ->
+                                    SegmentedButton(
+                                        selected = mode == keyMode,
+                                        onClick = { viewModel.setSpecialDayMode(date, keyMode) },
+                                        shape = SegmentedButtonDefaults.itemShape(btnIndex, 2),
+                                        modifier = Modifier.heightIn(min = 48.dp)
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                        }
+
+                        val hoursText = draft?.hoursText ?: formatDraftDouble(defaultHours)
+                        StrictDecimalField(
+                            label = "Horas en $name",
+                            value = hoursText,
+                            onValueChange = { viewModel.setSpecialDayHours(date, it) },
+                            error = draft?.hoursError,
+                            supportingHint = "Por defecto: ${formatDraftDouble(defaultHours)} h (rango 0–24 h)",
+                            suffix = "h"
+                        )
+
+                        val parsedHours = (parseDecimal(hoursText) as? DecimalParse.Valid)?.value
+                        val manualRate = state.overrides.byMode(mode)
+                        val summaryText = when {
+                            manualRate != null && !manualRate.isFinite() ->
+                                "Tarifa especial manual no válida."
+                            parsedHours == null || !parsedHours.isFinite() || parsedHours < 0.0 || parsedHours > 24.0 ->
+                                "Revisa las horas (0–24 h)."
+                            else -> {
+                                val info = rateFor(
+                                    date = date,
+                                    grade = grade,
+                                    mode = mode,
+                                    manual = manualRate,
+                                    hours = parsedHours,
+                                    projectGuardIncrease2027 = state.projectGuardIncrease2027
+                                )
+                                val shift = info.shiftAmount
+                                val rate = info.rate
+                                when {
+                                    rate == null -> info.reason ?: "Tarifa pendiente: indica tarifa de tu centro."
+                                    !rate.isFinite() -> "Tarifa especial manual no válida."
+                                    shift != null && shift.isFinite() -> "Guardia completa de 24 h = ${formatEur(shift)} · R$grade"
+                                    else -> {
+                                        val product = parsedHours * rate
+                                        if (product.isFinite()) {
+                                            "${formatNumber(parsedHours)} h × ${formatNumber(rate)} €/h = ${formatEur(round(product))} · R$grade · ${info.status}"
+                                        } else {
+                                            "Revisa las horas o la tarifa introducida."
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Text(
-                            text = "${weekdayEs(date).replaceFirstChar { it.uppercaseChar() }}, ${specialDayLabel(date)} de ${date.take(4)}",
+                            text = summaryText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Text(
+                            text = specialDayPreviewText(
+                                date = date,
+                                grade = grade,
+                                defaultHours = defaultHours,
+                                uiState = uiState
+                            ),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Switch(
-                        checked = enabled,
-                        onCheckedChange = { checked ->
-                            viewModel.setSpecialDayMode(
-                                date = date,
-                                mode = if (checked) "special" else ""
-                            )
-                        }
-                    )
-                }
-
-                if (enabled) {
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        listOf("special" to "Presencial", "locatedSpecial" to "Localizada")
-                            .forEachIndexed { btnIndex, (key, label) ->
-                                SegmentedButton(
-                                    selected = mode == key,
-                                    onClick = { viewModel.setSpecialDayMode(date, key) },
-                                    shape = SegmentedButtonDefaults.itemShape(btnIndex, 2),
-                                    modifier = Modifier.heightIn(min = 48.dp)
-                                ) {
-                                    Text(label)
-                                }
-                            }
-                    }
-
-                    val hoursText = draft?.hoursText ?: formatDraftDouble(defaultHours)
-                    StrictDecimalField(
-                        label = "Horas en $name",
-                        value = hoursText,
-                        onValueChange = { viewModel.setSpecialDayHours(date, it) },
-                        error = draft?.hoursError,
-                        supportingHint = "Por defecto: ${formatDraftDouble(defaultHours)} h (rango 0–24 h)",
-                        suffix = "h"
-                    )
-
-                    val parsedHours = (parseDecimal(hoursText) as? DecimalParse.Valid)?.value
-                    val summaryText = if (parsedHours == null || parsedHours < 0.0 || parsedHours > 24.0) {
-                        "Revisa las horas (0–24 h)."
-                    } else {
-                        val info = rateFor(
-                            date = date,
-                            grade = grade,
-                            mode = mode,
-                            manual = state.overrides.byMode(mode),
-                            hours = parsedHours,
-                            projectGuardIncrease2027 = state.projectGuardIncrease2027
-                        )
-                        val shift = info.shiftAmount
-                        val rate = info.rate
-                        when {
-                            rate == null -> info.reason ?: "Tarifa pendiente: indica tarifa de tu centro."
-                            shift != null -> "Guardia completa de 24 h = ${formatEur(shift)} · R$grade"
-                            else -> "${formatNumber(parsedHours)} h × ${formatNumber(rate)} €/h = ${formatEur(round(parsedHours * rate))} · R$grade · ${info.status}"
-                        }
-                    }
-                    Text(
-                        text = summaryText,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                } else {
-                    Text(
-                        text = "Sin guardia registrada · por defecto ${formatDraftDouble(defaultHours)} h.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             }
         }
 
         ExpandableSection(
             title = "Tarifa especial de tu centro",
-            initiallyExpanded = hasMissingRate ||
-                state.overrides.special != null ||
-                state.overrides.locatedSpecial != null
+            expanded = ratesExpanded,
+            onExpandedChange = { ratesExpanded = it }
         ) {
             Text(
                 text = "Sustituye la tarifa derivada en todos los días especiales de este mes.",
@@ -404,6 +489,48 @@ private fun SpecialDaysCard(
     }
 }
 
+private fun specialDayPreviewText(
+    date: String,
+    grade: Int,
+    defaultHours: Double,
+    uiState: NominaUiState
+): String {
+    val state = uiState.state
+    val parts = SPECIAL_MODES.map { mode ->
+        val label = if (mode == "special") "Presencial" else "Localizada"
+        val manual = state.overrides.byMode(mode)
+        if (manual != null && !manual.isFinite()) {
+            "$label: tarifa manual no válida"
+        } else {
+            val info = rateFor(
+                date = date,
+                grade = grade,
+                mode = mode,
+                manual = manual,
+                hours = defaultHours,
+                projectGuardIncrease2027 = state.projectGuardIncrease2027
+            )
+            val rate = info.rate
+            val shift = info.shiftAmount
+            when {
+                rate == null -> "$label sin tarifa"
+                !rate.isFinite() -> "$label: tarifa no válida"
+                shift != null && shift.isFinite() -> "$label ${formatEur(shift)}"
+                else -> {
+                    val product = defaultHours * rate
+                    if (product.isFinite()) {
+                        "$label ${formatEur(round(product))}"
+                    } else {
+                        "$label: revisa la tarifa"
+                    }
+                }
+            }
+        }
+    }
+    return "Sin guardia · referencia ${formatDraftDouble(defaultHours)} h: ${parts.joinToString(" · ")} (R$grade)."
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DatedGuardRowsCard(
     uiState: NominaUiState,
@@ -413,15 +540,14 @@ private fun DatedGuardRowsCard(
         title = "Guardias por fecha",
         subtitle = "Para guardias localizadas, cambios de curso a mitad de mes o tarifas distintas por fecha. Se suman a las horas generales."
     ) {
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Button(
                 onClick = { viewModel.addGuardRow() },
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
+                modifier = Modifier.heightIn(min = 48.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Add,
@@ -433,9 +559,7 @@ private fun DatedGuardRowsCard(
             }
             OutlinedButton(
                 onClick = viewModel::suggestTypicalGuardDates,
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
+                modifier = Modifier.heightIn(min = 48.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.AutoAwesome,
@@ -443,7 +567,7 @@ private fun DatedGuardRowsCard(
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Sugerir fechas", maxLines = 1)
+                Text("Sugerir fechas típicas")
             }
         }
 
@@ -455,12 +579,14 @@ private fun DatedGuardRowsCard(
             )
         } else {
             uiState.rowDrafts.forEachIndexed { index, draft ->
-                GuardRowItemCard(
-                    index = index,
-                    draft = draft,
-                    uiState = uiState,
-                    viewModel = viewModel
-                )
+                key(draft.id) {
+                    GuardRowItemCard(
+                        index = index,
+                        draft = draft,
+                        uiState = uiState,
+                        viewModel = viewModel
+                    )
+                }
             }
         }
     }
@@ -478,18 +604,25 @@ private fun GuardRowItemCard(
     val rowModel = state.rows.getOrNull(index)
     val grade = gradeOn(draft.date, state.profile)
     val summary = if (rowModel != null && draft.dateError == null && draft.hoursError == null && draft.rateError == null) {
-        val info = rateFor(
-            date = draft.date,
-            grade = grade,
-            mode = draft.mode,
-            manual = rowModel.rate,
-            hours = rowModel.hours,
-            projectGuardIncrease2027 = state.projectGuardIncrease2027
-        )
-        when {
-            info.shiftAmount != null -> "${formatEur(info.shiftAmount ?: 0.0)} · guardia 24 h · R$grade"
-            info.rate != null -> "${formatNumber(info.rate ?: 0.0)} €/h × ${formatNumber(rowModel.hours)} h · R$grade · ${info.status}"
-            else -> info.reason ?: "Tarifa pendiente"
+        val manual = rowModel.rate
+        if (manual != null && !manual.isFinite()) {
+            "Tarifa manual no válida."
+        } else {
+            val info = rateFor(
+                date = draft.date,
+                grade = grade,
+                mode = draft.mode,
+                manual = manual,
+                hours = rowModel.hours,
+                projectGuardIncrease2027 = state.projectGuardIncrease2027
+            )
+            val rate = info.rate
+            val shift = info.shiftAmount
+            when {
+                shift != null && shift.isFinite() -> "${formatEur(shift)} · guardia 24 h · R$grade"
+                rate != null && rate.isFinite() -> "${formatNumber(rate)} €/h × ${formatNumber(rowModel.hours)} h · R$grade · ${info.status}"
+                else -> info.reason ?: "Tarifa pendiente"
+            }
         }
     } else {
         "Revisa los datos de este tramo."
@@ -620,6 +753,15 @@ private fun AdjustmentsCard(
                 supportingHint = "Un mes completo equivale a 1."
             )
         }
+
+        OutlinedButton(
+            onClick = viewModel::resetMonthAdjustments,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+        ) {
+            Text(stringResource(R.string.action_reset_month))
+        }
     }
 }
 
@@ -650,26 +792,18 @@ private fun OverridesCard(
             initiallyExpanded = o.anySome() || uiState.overrideErrors.isNotEmpty()
         ) {
             fields.forEach { (meta, isManual) ->
-                val (key, label, suffix) = meta
+                val (keyName, label, suffix) = meta
                 StrictDecimalField(
                     label = label,
-                    value = uiState.overrideTexts[key].orEmpty(),
-                    onValueChange = { viewModel.setOverride(key, it) },
-                    error = uiState.overrideErrors[key],
+                    value = uiState.overrideTexts[keyName].orEmpty(),
+                    onValueChange = { viewModel.setOverride(keyName, it) },
+                    error = uiState.overrideErrors[keyName],
                     placeholder = "Automático",
                     allowResetToAuto = true,
                     isManual = isManual,
-                    onResetToAuto = { viewModel.resetOverride(key) },
+                    onResetToAuto = { viewModel.resetOverride(keyName) },
                     suffix = suffix
                 )
-            }
-            OutlinedButton(
-                onClick = viewModel::resetMonthAdjustments,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-            ) {
-                Text(stringResource(R.string.action_reset_month))
             }
         }
     }
@@ -683,13 +817,14 @@ private fun ReconcileInputsCard(
     val r = uiState.state.reconcile
     SectionCard(
         title = "Totales de la nómina emitida",
-        subtitle = "Copia los totales del recibo. Escribe las deducciones en positivo y las devoluciones en negativo. Si un concepto no figura, escribe 0."
+        subtitle = "Copia los totales del recibo. Escribe las deducciones en positivo y las devoluciones en negativo (usa el botón ± si tu teclado no muestra el signo). Si un concepto no figura, escribe 0."
     ) {
         StrictDecimalField(
             label = "Total devengado",
             value = r.gross,
             onValueChange = { viewModel.setReconcileField("gross", it) },
             error = uiState.reconcileErrors["gross"],
+            allowNegative = true,
             suffix = "€"
         )
         StrictDecimalField(
@@ -697,6 +832,7 @@ private fun ReconcileInputsCard(
             value = r.ss,
             onValueChange = { viewModel.setReconcileField("ss", it) },
             error = uiState.reconcileErrors["ss"],
+            allowNegative = true,
             suffix = "€"
         )
         StrictDecimalField(
@@ -704,6 +840,7 @@ private fun ReconcileInputsCard(
             value = r.withheld,
             onValueChange = { viewModel.setReconcileField("withheld", it) },
             error = uiState.reconcileErrors["withheld"],
+            allowNegative = true,
             suffix = "€"
         )
         StrictDecimalField(
@@ -711,6 +848,7 @@ private fun ReconcileInputsCard(
             value = r.otherDeductions,
             onValueChange = { viewModel.setReconcileField("otherDeductions", it) },
             error = uiState.reconcileErrors["otherDeductions"],
+            allowNegative = true,
             suffix = "€"
         )
         StrictDecimalField(
@@ -718,6 +856,7 @@ private fun ReconcileInputsCard(
             value = r.declaredNet,
             onValueChange = { viewModel.setReconcileField("declaredNet", it) },
             error = uiState.reconcileErrors["declaredNet"],
+            allowNegative = true,
             supportingHint = "Si lo introduces, comprobaremos si el recibo cuadra al céntimo.",
             suffix = "€"
         )
@@ -740,7 +879,13 @@ internal fun SwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 48.dp),
+            .heightIn(min = 48.dp)
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange
+            )
+            .padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -761,7 +906,7 @@ internal fun SwitchRow(
         Spacer(modifier = Modifier.width(12.dp))
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange
+            onCheckedChange = null
         )
     }
 }

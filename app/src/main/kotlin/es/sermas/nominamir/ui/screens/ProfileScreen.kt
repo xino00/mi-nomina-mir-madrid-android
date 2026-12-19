@@ -1,7 +1,10 @@
 package es.sermas.nominamir.ui.screens
 
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -11,6 +14,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SegmentedButton
@@ -21,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import es.sermas.nominamir.R
 import es.sermas.nominamir.core.AppTheme
@@ -39,15 +44,16 @@ import es.sermas.nominamir.ui.components.SectionCard
 import es.sermas.nominamir.ui.components.SelectorDropdown
 import es.sermas.nominamir.ui.components.StrictDecimalField
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ProfileScreen(
     uiState: NominaUiState,
     viewModel: NominaViewModel,
     onSaved: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    scrollState: ScrollState = rememberScrollState(),
     contentPadding: PaddingValues = PaddingValues(16.dp)
 ) {
-    val scrollState = rememberScrollState()
     val state = uiState.state
     val profile = state.profile
 
@@ -58,20 +64,26 @@ fun ProfileScreen(
             .padding(contentPadding),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        if (uiState.profileValidationErrors.isNotEmpty()) {
+            ReceiptErrorBox(errors = uiState.profileValidationErrors)
+        }
+
         SectionCard(
             title = "Residencia y fechas de curso",
             subtitle = "Indica tu curso actual y cuándo empezó. Las demás fechas se proponen solas; revísalas con tu contrato."
         ) {
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                (1..5).forEachIndexed { index, grade ->
-                    SegmentedButton(
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                (1..5).forEach { grade ->
+                    FilterChip(
                         selected = uiState.anchorGrade == grade,
                         onClick = { viewModel.setAnchorGrade(grade) },
-                        shape = SegmentedButtonDefaults.itemShape(index, 5),
+                        label = { Text("R$grade") },
                         modifier = Modifier.heightIn(min = 48.dp)
-                    ) {
-                        Text("R$grade")
-                    }
+                    )
                 }
             }
 
@@ -93,7 +105,9 @@ fun ProfileScreen(
 
             ExpandableSection(
                 title = "Fechas de inicio R1–R5 y fin de residencia",
-                initiallyExpanded = uiState.gradeDateErrors.any { it != null } || uiState.endDateError != null
+                initiallyExpanded = uiState.gradeDateErrors.any { it != null } ||
+                    uiState.endDateError != null ||
+                    uiState.profileValidationErrors.any { it.contains("R") || it.contains("residencia") || it.contains("cursos") }
             ) {
                 (0..4).forEach { idx ->
                     IsoDateField(
@@ -144,7 +158,8 @@ fun ProfileScreen(
                 title = "Previsión anual de guardias (para afinar el IRPF)",
                 initiallyExpanded = uiState.forecastErrors.isNotEmpty() ||
                     uiState.accumulatedGrossError != null ||
-                    uiState.accumulatedWithheldError != null
+                    uiState.accumulatedWithheldError != null ||
+                    uiState.profileValidationErrors.any { it.contains("acumulad") }
             ) {
                 Text(
                     text = "Patrón anual repartido entre los meses activos. En 2026 añade cobros de guardias de 2025 en «Otros ingresos anuales» si corresponde.",
@@ -159,12 +174,12 @@ fun ProfileScreen(
                     Triple("specialGross", "Importe anual especiales (€)", "€"),
                     Triple("otherGross", "Otros ingresos anuales sujetos (€)", "€")
                 )
-                annualFields.forEach { (key, label, suffix) ->
+                annualFields.forEach { (keyName, label, suffix) ->
                     StrictDecimalField(
                         label = label,
-                        value = uiState.forecastTexts[key].orEmpty(),
-                        onValueChange = { viewModel.setForecastField(key, it) },
-                        error = uiState.forecastErrors[key],
+                        value = uiState.forecastTexts[keyName].orEmpty(),
+                        onValueChange = { viewModel.setForecastField(keyName, it) },
+                        error = uiState.forecastErrors[keyName],
                         suffix = suffix
                     )
                 }
@@ -208,7 +223,11 @@ fun ProfileScreen(
                                 shape = SegmentedButtonDefaults.itemShape(idx, 2),
                                 modifier = Modifier.heightIn(min = 48.dp)
                             ) {
-                                Text(year.toString())
+                                Text(
+                                    text = year.toString(),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
@@ -282,7 +301,11 @@ fun ProfileScreen(
                         shape = SegmentedButtonDefaults.itemShape(index, AppTheme.entries.size),
                         modifier = Modifier.heightIn(min = 48.dp)
                     ) {
-                        Text(theme.label)
+                        Text(
+                            text = theme.label,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }

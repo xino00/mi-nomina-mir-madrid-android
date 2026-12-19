@@ -51,7 +51,7 @@ O en una sola ejecución (la misma que valida el workflow de CI en `.github/work
 ### Salidas APK
 
 - **Debug (instalable para pruebas):** `app/build/outputs/apk/debug/app-debug.apk`
-- **Release (minificada con R8 + `shrinkResources`, sin firmar):** `app/build/outputs/apk/release/app-release-unsigned.apk`
+- **Release (minificada con R8 + `shrinkResources`, recursos filtrados a `es`, sin `DebugProbesKt.bin`, `META-INF/*.version` ni `libdatastore_shared_counter.so`, sin firmar):** `app/build/outputs/apk/release/app-release-unsigned.apk`
 
 No se incluye ningún keystore en el repositorio; para distribuir o instalar la variante `release`, fírmala con tu propia clave mediante `apksigner` o tu configuración local de firma.
 
@@ -61,7 +61,7 @@ No se incluye ningún keystore en el repositorio; para distribuir o instalar la 
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-En el dispositivo también puedes habilitar «Instalar aplicaciones desconocidas» e instalar el artefacto `app-debug-apk` generado por GitHub Actions.
+En el dispositivo también puedes habilitar «Instalar aplicaciones desconocidas» e instalar el artefacto `app-debug-apk` generado por GitHub Actions (conservado 14 días).
 
 ## Paridad entre implementaciones
 

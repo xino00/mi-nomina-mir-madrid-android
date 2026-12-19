@@ -493,4 +493,162 @@ class EngineTest {
             ).hasValue,
         )
     }
+
+    @Test
+    fun regresionesAuditoriaAdversarial() {
+        // 1. round / roundChecked / toCents: desbordamiento, deriva >= 2^52 y epsilon
+        assertNull(roundChecked(1e307))
+        var threw = false
+        try {
+            round(1e307)
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue(threw)
+        assertEquals(45035996273704.96, round(45035996273704.96), 0.0)
+        assertEquals(1e15, round(1e15), 0.0)
+        assertEquals(101L, toCents(1.005))
+        assertEquals(15002L, toCents(1000.10 * 0.15))
+        assertEquals("1,01\u00A0€", formatEur(1.005))
+        assertEquals("150,02\u00A0€", formatEur(1000.10 * 0.15))
+        assertEquals("0,15\u00A0€", formatEur(0.145))
+        assertEquals("—", formatEur(Double.NaN))
+        assertEquals("−1.000.000.000.000.000.000,00\u00A0€", formatEur(-1e18))
+        assertEquals("1.000.000.000.000.000.000,00\u00A0€", formatEur(1e18))
+
+        // 2. formatPercent decimal half-up simétrico y sin −0,00 %
+        assertEquals("1,01\u00A0%", formatPercent(1.005, 2))
+        assertEquals("0,02\u00A0%", formatPercent(0.015, 2))
+        assertEquals("−0,01\u00A0%", formatPercent(-0.005, 2))
+        assertEquals("0,01\u00A0%", formatPercent(0.005, 2))
+        assertEquals("0,00\u00A0%", formatPercent(-0.001, 2))
+
+        // 3. formatReceiptText sin −0,00 € y con hasValue = false
+        val unconfigured = defaultState()
+        val unconfiguredRes = calculate(unconfigured)
+        assertFalse(unconfiguredRes.hasValue)
+        assertTrue(formatReceiptText(unconfiguredRes, unconfigured).contains("No hay un recibo calculado"))
+
+        val zeroDeductions = scenario(2).copy(overrides = Overrides(tax = 0.0, ss = 0.0))
+        val zeroText = formatReceiptText(calculate(zeroDeductions), zeroDeductions)
+        assertTrue(zeroText.contains("IRPF (0 %): 0,00\u00A0€"))
+        assertTrue(zeroText.contains("Cotizaciones SS: 0,00\u00A0€"))
+        assertFalse(zeroText.contains("−0,00\u00A0€"))
+
+        // 4. formatReviewDate / formatReviewDateNumeric validan ISO real
+        assertEquals("2026-13-01", formatReviewDate("2026-13-01"))
+        assertEquals("2026-12-xx", formatReviewDate("2026-12-xx"))
+        assertEquals("not-a-date-at-all", formatReviewDateNumeric("not-a-date-at-all"))
+
+        // 5. rows.size > 100 rechazado en validate()
+        val tooManyRows = scenario(2).copy(
+            rows = List(101) { GuardRowInput("2026-10-01", "labour", 1.0) },
+        )
+        assertTrue(validate(tooManyRows).any { it.contains("100") })
+        assertFalse(calculate(tooManyRows).hasValue)
+
+        // 6. Secciones desactivadas omiten validación numérica y no rompen estimateTax
+        val base = scenario(2)
+        val disabledSd = base.specialDays.toMutableMap()
+        disabledSd["2026-12-24"] = SpecialDayEntry(mode = "", hours = Double.NaN)
+        val disabledSections = base.copy(
+            specialDays = disabledSd,
+            vacation = Vacation(enabled = false, average = Double.NaN, fraction = 5.0),
+            profile = base.profile.copy(
+                accumulated = Accumulated(enabled = false, year = 2020, gross = -1.0, withheld = Double.NaN),
+            ),
+        )
+        val disabledRes = calculate(disabledSections)
+        assertTrue("Errors: ${disabledRes.errors}", disabledRes.errors.isEmpty())
+        assertTrue(disabledRes.hasValue)
+
+        // 7. Etiquetas de validación 100 % en español
+        val badValidation = validate(
+            base.copy(
+                hours = Hours(labour = -1.0, holiday = -1.0),
+                overrides = Overrides(tax = -1.0, ss = -1.0, locatedSpecial = -1.0),
+                profile = base.profile.copy(
+                    forecast = base.profile.forecast.copy(grossOverride = -1.0, ssOverride = -1.0),
+                    accumulated = Accumulated(enabled = true, year = 2026, gross = -1.0, withheld = -1.0),
+                ),
+            ),
+        )
+        val joined = badValidation.joinToString(" | ")
+        assertTrue(joined.contains("guardias laborables"))
+        assertTrue(joined.contains("guardias festivas"))
+        assertTrue(joined.contains("IRPF manual"))
+        assertTrue(joined.contains("Seguridad Social manual"))
+        assertTrue(joined.contains("guardia especial localizada"))
+        assertTrue(joined.contains("bruto anual previsto"))
+        assertTrue(joined.contains("Seguridad Social anual prevista"))
+        assertTrue(joined.contains("bruto acumulado"))
+        assertTrue(joined.contains("IRPF retenido acumulado"))
+        assertFalse(joined.contains("grossOverride"))
+        assertFalse(joined.contains("locatedSpecial"))
+
+        // 8. specialDayLabel, rateFor modo inválido, addMonth y extraFor seguros, aviso legacy hours = 0
+        assertEquals("4 de julio", specialDayLabel("2026-07-04"))
+        assertEquals("12345", specialDayLabel("12345"))
+        val badMode = rateFor("2026-06-01", 2, "invalidMode", null, 0.0, true)
+        assertNull(badMode.rate)
+        assertEquals("error", badMode.status)
+        assertEquals("-0001-12", addMonth("0000-01", -1))
+        assertEquals("202", addMonth("202", 0))
+        assertEquals(0.0, extraFor("202", base.profile), 0.0)
+        val zeroLegacy = calculate(
+            base.copy(
+                month = "2027-01",
+                rows = listOf(GuardRowInput("2026-10-01", "special", 0.0)),
+            ),
+        )
+        assertFalse(zeroLegacy.warnings.any { it.contains("versión anterior") })
+
+        // 9. Migración v1 mixta, fuera de 2026–2027 y rechazo de claves no canónicas
+        val mixedObj = nominaJson.parseToJsonElement(encodeState(base)).jsonObject.toMutableMap()
+        mixedObj["month"] = JsonPrimitive("2027-01")
+        mixedObj["delay"] = JsonPrimitive(1)
+        mixedObj["specialDays"] = buildJsonObject {
+            put("12-24", "special")
+            put("2026-12-25", buildJsonObject {
+                put("mode", "locatedSpecial")
+                put("hours", 12)
+            })
+        }
+        val mixedLoaded = decodeState(JsonObject(mixedObj).toString())
+        assertFalse(mixedLoaded.error)
+        assertEquals("special", mixedLoaded.state.specialDays["2026-12-24"]!!.mode)
+        assertEquals("locatedSpecial", mixedLoaded.state.specialDays["2026-12-25"]!!.mode)
+        assertEquals(12.0, mixedLoaded.state.specialDays["2026-12-25"]!!.hours, 0.0)
+
+        val jan26Obj = nominaJson.parseToJsonElement(encodeState(base)).jsonObject.toMutableMap()
+        jan26Obj["month"] = JsonPrimitive("2026-01")
+        jan26Obj["delay"] = JsonPrimitive(1)
+        jan26Obj["specialDays"] = buildJsonObject {
+            put("12-24", "special")
+            put("01-01", "special")
+        }
+        val jan26Loaded = decodeState(JsonObject(jan26Obj).toString())
+        assertFalse(jan26Loaded.error)
+        assertEquals("special", jan26Loaded.state.specialDays["2025-12-24"]!!.mode)
+        assertEquals("special", jan26Loaded.state.specialDays["2026-01-01"]!!.mode)
+
+        val jan28Obj = nominaJson.parseToJsonElement(encodeState(base)).jsonObject.toMutableMap()
+        jan28Obj["month"] = JsonPrimitive("2028-01")
+        jan28Obj["delay"] = JsonPrimitive(1)
+        jan28Obj["specialDays"] = buildJsonObject { put("12-24", "special") }
+        val jan28Loaded = decodeState(JsonObject(jan28Obj).toString())
+        assertFalse(jan28Loaded.error)
+        assertEquals("special", jan28Loaded.state.specialDays["2027-12-24"]!!.mode)
+
+        for (badKey in listOf("2026-07-04", "", "foo")) {
+            val badSdObj = nominaJson.parseToJsonElement(encodeState(base)).jsonObject.toMutableMap()
+            badSdObj["specialDays"] = buildJsonObject {
+                put(badKey, buildJsonObject {
+                    put("mode", "special")
+                    put("hours", 24)
+                })
+            }
+            assertTrue("Should reject key '$badKey'", decodeState(JsonObject(badSdObj).toString()).error)
+        }
+    }
 }

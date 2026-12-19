@@ -2,15 +2,13 @@ package es.sermas.nominamir.core
 
 import java.math.BigDecimal
 import java.math.RoundingMode
-import java.text.DecimalFormat
-import java.text.DecimalFormatSymbols
-import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.pow
 
 /**
  * Formateo español de importes, porcentajes, fechas y recibo compartible en texto plano.
  */
-private val ES_LOCALE: Locale = Locale.forLanguageTag("es-ES")
+private const val FORMAT_EPSILON = 2.220446049250313E-16
 
 private fun groupThousands(digits: String): String {
     val sb = StringBuilder(digits.length + digits.length / 3)
@@ -25,15 +23,38 @@ private fun groupThousands(digits: String): String {
     return sb.reverse().toString()
 }
 
+private fun roundDecimalHalfUp(value: Double, decimals: Int): BigDecimal {
+    require(decimals >= 0) { "Número de decimales negativo." }
+    val factor = 10.0.pow(decimals)
+    val scaled = abs(value) * factor
+    val result = if (scaled.isFinite() && scaled < EXACT_INT_LIMIT) {
+        val nudged = scaled + 4.0 * FORMAT_EPSILON * maxOf(1.0, scaled)
+        val roundedUnits = roundHalfAwayFromZero(nudged)
+        val bd = BigDecimal.valueOf(roundedUnits.toLong()).movePointLeft(decimals)
+        val signed = if (value < 0.0 && roundedUnits > 0.0) bd.negate() else bd
+        signed.setScale(decimals, RoundingMode.HALF_UP)
+    } else {
+        BigDecimal.valueOf(value).setScale(decimals, RoundingMode.HALF_UP)
+    }
+    return if (result.signum() == 0) BigDecimal.ZERO.setScale(decimals) else result
+}
+
 fun formatEur(value: Double): String {
     if (!value.isFinite()) return "—"
-    val cents = toCents(value)
-    val negative = cents < 0L
-    val absCents = abs(cents)
-    val euros = absCents / 100L
-    val rem = absCents % 100L
+    val rounded = roundDecimalHalfUp(value, decimals = 2)
+    val negative = rounded.signum() < 0
+    val plain = rounded.abs().toPlainString()
+    val dotIndex = plain.indexOf('.')
+    val euros = if (dotIndex >= 0) plain.substring(0, dotIndex) else plain
+    val cents = if (dotIndex >= 0) plain.substring(dotIndex + 1).padEnd(2, '0') else "00"
     val sign = if (negative) "−" else ""
-    return "$sign${groupThousands(euros.toString())},${rem.toString().padStart(2, '0')}\u00A0€"
+    return "$sign${groupThousands(euros)},$cents\u00A0€"
+}
+
+private fun formatSignedDeduction(value: Double): String {
+    if (!value.isFinite()) return "—"
+    val rounded = roundDecimalHalfUp(value, decimals = 2)
+    return if (rounded.signum() == 0) formatEur(0.0) else formatEur(-value)
 }
 
 fun formatNumber(value: Double): String {
@@ -55,14 +76,11 @@ fun formatNumber(value: Double): String {
 
 fun formatPercent(value: Double, decimals: Int = 2): String {
     if (!value.isFinite()) return "—"
-    val clean = if (value == 0.0) 0.0 else value
-    val symbols = DecimalFormatSymbols.getInstance(ES_LOCALE)
-    val pattern = if (decimals > 0) "0." + "0".repeat(decimals) else "0"
-    val df = DecimalFormat(pattern, symbols)
-    df.roundingMode = RoundingMode.HALF_UP
-    val formatted = df.format(abs(clean))
-    val sign = if (clean < 0.0 && formatted != "0" && !formatted.all { it == '0' || it == ',' }) "−" else ""
-    return "$sign$formatted\u00A0%"
+    val rounded = roundDecimalHalfUp(value, decimals)
+    val negative = rounded.signum() < 0
+    val plain = rounded.abs().toPlainString().replace('.', ',')
+    val sign = if (negative) "−" else ""
+    return "$sign$plain\u00A0%"
 }
 
 fun formatMonthLabel(month: String): String {
@@ -91,8 +109,8 @@ fun formatMonthLabel(month: String): String {
 }
 
 fun formatReviewDate(iso: String): String {
-    if (iso.length < 10) return iso
-    val day = iso.substring(8, 10).toIntOrNull() ?: 0
+    if (!validDate(iso)) return iso
+    val day = iso.substring(8, 10).toInt()
     val mon = when (iso.substring(5, 7)) {
         "01" -> "ene"
         "02" -> "feb"
@@ -106,13 +124,13 @@ fun formatReviewDate(iso: String): String {
         "10" -> "oct"
         "11" -> "nov"
         "12" -> "dic"
-        else -> ""
+        else -> return iso
     }
     return "$day $mon ${iso.substring(0, 4)}"
 }
 
 fun formatReviewDateNumeric(iso: String): String {
-    if (iso.length < 10) return iso
+    if (!validDate(iso)) return iso
     return "${iso.substring(8, 10)}/${iso.substring(5, 7)}/${iso.substring(0, 4)}"
 }
 
@@ -127,6 +145,9 @@ fun formatGradeText(state: AppState): String {
 }
 
 fun formatReceiptText(result: CalculationResult, state: AppState): String {
+    if (!result.hasValue) {
+        return "No hay un recibo calculado. Completa o revisa los datos e inténtalo de nuevo."
+    }
     val lines = mutableListOf(
         "Recibo de nómina MIR Madrid — ${formatMonthLabel(state.month)} (${formatGradeText(state)})",
         "Sueldo: ${formatEur(result.fixed.salary)}",
@@ -146,10 +167,10 @@ fun formatReceiptText(result: CalculationResult, state: AppState): String {
         lines.add("Otros devengos: ${formatEur(state.otherGross)}")
     }
     lines.add("Total devengado: ${formatEur(result.gross)}")
-    lines.add("IRPF (${formatNumber(result.rate)} %): −${formatEur(result.withheld)}")
-    lines.add("Cotizaciones SS: −${formatEur(result.ss)}")
+    lines.add("IRPF (${formatNumber(result.rate)} %): ${formatSignedDeduction(result.withheld)}")
+    lines.add("Cotizaciones SS: ${formatSignedDeduction(result.ss)}")
     if (state.otherDeductions > 0.0) {
-        lines.add("Otros descuentos: −${formatEur(state.otherDeductions)}")
+        lines.add("Otros descuentos: ${formatSignedDeduction(state.otherDeductions)}")
     }
     lines.add("Líquido a percibir: ${formatEur(result.net)}")
     return lines.joinToString("\n")

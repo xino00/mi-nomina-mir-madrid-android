@@ -1,7 +1,9 @@
 package es.sermas.nominamir
 
+import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.lifecycle.ViewModelProvider
@@ -22,7 +24,17 @@ class MainActivity : ComponentActivity() {
         )[NominaViewModel::class.java]
 
         setContent {
-            NominaApp(viewModel = viewModel)
+            NominaApp(
+                viewModel = viewModel,
+                onDarkThemeResolved = { useDark ->
+                    val style = if (useDark) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    }
+                    enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+                }
+            )
         }
     }
 }

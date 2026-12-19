@@ -52,6 +52,8 @@ private fun checkField(
     value: Double?,
     label: String,
     optional: Boolean,
+    maxAbs: Double,
+    limitLabel: String,
     errors: MutableList<String>,
 ): Long? {
     if (value == null) {
@@ -60,8 +62,8 @@ private fun checkField(
         }
         return null
     }
-    if (!value.isFinite() || abs(value) > 1_000_000.0) {
-        errors.add("Revisa «$label». Admite importes entre −1.000.000 y 1.000.000 €.")
+    if (!value.isFinite() || abs(value) > maxAbs) {
+        errors.add("Revisa «$label». Admite importes entre −$limitLabel y $limitLabel €.")
         return null
     }
     val cents = toCents(value)
@@ -74,15 +76,15 @@ private fun checkField(
 
 /**
  * Los cuatro totales se copian del recibo. Una devolución lleva signo negativo
- * en la columna de descuentos. El líquido declarado es opcional.
+ * en la columna de descuentos. El líquido declarado es opcional y admite hasta ±4.000.000 €.
  */
 fun reconcileReceipt(receipt: ReceiptInput): ReceiptReconciliation {
     val errors = mutableListOf<String>()
-    val gross = checkField(receipt.gross, "total devengado", false, errors)
-    val ss = checkField(receipt.ss, "cotizaciones del trabajador", false, errors)
-    val withheld = checkField(receipt.withheld, "IRPF retenido", false, errors)
-    val otherDeductions = checkField(receipt.otherDeductions, "otros descuentos", false, errors)
-    val declaredNet = checkField(receipt.declaredNet, "líquido declarado", true, errors)
+    val gross = checkField(receipt.gross, "total devengado", false, 1_000_000.0, "1.000.000", errors)
+    val ss = checkField(receipt.ss, "cotizaciones del trabajador", false, 1_000_000.0, "1.000.000", errors)
+    val withheld = checkField(receipt.withheld, "IRPF retenido", false, 1_000_000.0, "1.000.000", errors)
+    val otherDeductions = checkField(receipt.otherDeductions, "otros descuentos", false, 1_000_000.0, "1.000.000", errors)
+    val declaredNet = checkField(receipt.declaredNet, "líquido declarado", true, 4_000_000.0, "4.000.000", errors)
 
     if (errors.isNotEmpty()) {
         return ReceiptReconciliation(errors = errors, net = null, difference = null)
@@ -126,43 +128,75 @@ fun compareWithIssued(estimated: CalculationResult, issued: ReceiptInput): Issue
  * Construye el modelo estructurado de líneas y etiquetas para representar el recibo en pantalla.
  */
 fun buildReceiptModel(result: CalculationResult, state: AppState): ReceiptModel {
+    val is2027 = state.month >= "2027-01"
+    val o = state.overrides
     val badges = mutableListOf<String>()
     if (state.month.startsWith("2027")) badges.add("Provisional 2027")
-    if (result.parts.any { it.parameters.status.hasProvisional() }) badges.add("SS provisional")
-    if (state.overrides.anySome()) badges.add("Ajustes manuales")
+    if (o.ss == null && result.parts.any { it.parameters.status.hasProvisional() }) badges.add("SS provisional")
+    if (o.anySome()) badges.add("Ajustes manuales")
     if (result.rows.any { it.projectionRule != null }) badges.add("+4,5 % guardias")
     if (badges.isEmpty()) badges.add("Normativa publicada")
+
+    val salaryNote = when {
+        o.salary != null -> "Manual"
+        is2027 -> "Provisional · sueldo 2026 × 1,045"
+        else -> "Publicado · tabla SERMAS 2026"
+    }
+    val trainingNote = when {
+        o.training != null -> "Manual"
+        is2027 && o.salary == null -> "Provisional · mínimo 2027 × sueldo estimado"
+        is2027 -> "Publicado · mínimo 2027 × sueldo manual"
+        else -> "Publicado · tabla SERMAS 2026"
+    }
+    val ordinaryRows = result.rows.filter { !isSpecialMode(it.mode) }
+    val ordinaryNote = when {
+        ordinaryRows.any { it.status == "manual" } -> "Manual · incluye tarifas manuales"
+        ordinaryRows.any { it.status == "provisional" } -> "Provisional · proyección +4,5 % sobre tabla 2027"
+        else -> "Tarifa y curso según fecha trabajada"
+    }
 
     val earnings = mutableListOf(
         ReceiptLineItem(
             label = "Sueldo base",
             amount = result.fixed.salary,
-            badge = if (state.overrides.salary != null) "Manual" else null,
+            note = salaryNote,
+            badge = if (o.salary != null) "Manual" else null,
         ),
         ReceiptLineItem(
             label = "Complemento de grado formativo",
             amount = result.fixed.training,
-            badge = if (state.overrides.training != null) "Manual" else null,
+            note = trainingNote,
+            badge = if (o.training != null) "Manual" else null,
         ),
         ReceiptLineItem(
             label = "Guardias ordinarias",
             amount = result.ordinaryGuards,
+            note = ordinaryNote,
         ),
     )
-    if (result.rows.any { isSpecialMode(it.mode) }) {
+    val specialRows = result.rows.filter { isSpecialMode(it.mode) }
+    if (specialRows.isNotEmpty()) {
+        val specialNote = when {
+            specialRows.any { it.status == "manual" } -> "Incluye tarifa del centro"
+            specialRows.all { it.status == "publicada" } -> "Publicado · guardia completa de 24 h"
+            specialRows.any { it.status == "provisional" } -> "Provisional · doble de la hora festiva"
+            else -> "Derivada · doble de la hora festiva"
+        }
         earnings.add(
             ReceiptLineItem(
                 label = "Guardias de días especiales",
                 amount = result.specialGuards,
+                note = specialNote,
             ),
         )
     }
-    if (result.extra > 0.0 || state.overrides.extra != null) {
+    if (result.extra > 0.0 || o.extra != null) {
         earnings.add(
             ReceiptLineItem(
                 label = "Paga extraordinaria",
                 amount = result.extra,
-                badge = if (state.overrides.extra != null) "Manual" else "Provisional",
+                note = if (o.extra != null) "Manual" else "Provisional · ponderada por curso",
+                badge = if (o.extra != null) "Manual" else "Provisional",
             ),
         )
     }
@@ -171,6 +205,7 @@ fun buildReceiptModel(result: CalculationResult, state: AppState): ReceiptModel 
             ReceiptLineItem(
                 label = "Compensación vacacional",
                 amount = result.vacation,
+                note = "Manual · media y fracción introducidas",
             ),
         )
     }
@@ -179,44 +214,82 @@ fun buildReceiptModel(result: CalculationResult, state: AppState): ReceiptModel 
             ReceiptLineItem(
                 label = "Otros devengos",
                 amount = state.otherGross,
+                note = "Manual · sujetos a IRPF y cotización",
             ),
         )
     }
 
     val deductions = mutableListOf<ReceiptLineItem>()
-    if (state.overrides.ss != null) {
+    if (o.ss != null) {
         deductions.add(
             ReceiptLineItem(
                 label = "Cotizaciones Seguridad Social",
                 amount = result.ss,
+                note = "Manual · cuota total",
                 badge = "Manual",
             ),
         )
     } else {
-        deductions.add(ReceiptLineItem("Contingencias comunes (4,70 %)", result.contributions.common))
+        deductions.add(
+            ReceiptLineItem(
+                label = "Contingencias comunes (4,70 %)",
+                amount = result.contributions.common,
+                note = "Estimadas · bases por mes de devengo",
+            ),
+        )
         val unempPct = formatNumber(state.profile.unemploymentRate)
         deductions.add(
             ReceiptLineItem(
                 label = "Desempleo ($unempPct %)",
                 amount = result.contributions.unemployment,
+                note = if (state.profile.unemploymentRate == SS_UNEMPLOYMENT_RATE_REDUCED) {
+                    "Supuesto específico"
+                } else {
+                    "MIR temporal ordinario"
+                },
                 badge = if (state.profile.unemploymentRate == SS_UNEMPLOYMENT_RATE_REDUCED) "Manual" else null,
             ),
         )
-        deductions.add(ReceiptLineItem("Formación profesional (0,10 %)", result.contributions.training))
-        deductions.add(ReceiptLineItem("MEI", result.contributions.mei))
+        deductions.add(
+            ReceiptLineItem(
+                label = "Formación profesional (0,10 %)",
+                amount = result.contributions.training,
+                note = "Estimadas · base AT/EP",
+            ),
+        )
+        deductions.add(
+            ReceiptLineItem(
+                label = "MEI",
+                amount = result.contributions.mei,
+                note = if (is2027) "Publicado · RDL 46/2026 (0,17 %)" else "Publicado · Orden PJC/297/2026 (0,15 %)",
+            ),
+        )
         if (result.contributions.solidarity > 0.0) {
-            deductions.add(ReceiptLineItem("Cotización de solidaridad", result.contributions.solidarity))
+            deductions.add(
+                ReceiptLineItem(
+                    label = "Cotización de solidaridad",
+                    amount = result.contributions.solidarity,
+                    note = if (is2027) "Provisional · reparto derivado" else "Publicado · Orden PJC/297/2026",
+                ),
+            )
         }
     }
     deductions.add(
         ReceiptLineItem(
             label = "IRPF (${formatNumber(result.rate)} %)",
             amount = result.withheld,
-            badge = if (state.overrides.tax != null) "Manual" else null,
+            note = if (o.tax != null) "Manual" else "Estimación · algoritmo AEAT ${state.month.take(4)}",
+            badge = if (o.tax != null) "Manual" else null,
         ),
     )
     if (state.otherDeductions > 0.0) {
-        deductions.add(ReceiptLineItem("Otros descuentos", state.otherDeductions))
+        deductions.add(
+            ReceiptLineItem(
+                label = "Otros descuentos",
+                amount = state.otherDeductions,
+                note = "Manual",
+            ),
+        )
     }
 
     val totalDeductions = round(result.ss + result.withheld + result.otherDeductions)

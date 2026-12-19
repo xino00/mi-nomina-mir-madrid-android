@@ -25,13 +25,21 @@ fun monthDays(month: String): Int {
     return daysInYearMonth(y, m)
 }
 
+private val MONTH_STRING_REGEX = Regex("^(\\d{4})-(0[1-9]|1[0-2])$")
+
 fun addMonth(month: String, delta: Int): String {
-    val y = month.substring(0, 4).toIntOrNull() ?: 2026
-    val m = month.substring(5, 7).toIntOrNull() ?: 1
+    val match = MONTH_STRING_REGEX.matchEntire(month) ?: return month
+    val y = match.groupValues[1].toIntOrNull() ?: return month
+    val m = match.groupValues[2].toIntOrNull() ?: return month
     val total = y * 12 + (m - 1) + delta
     val newY = Math.floorDiv(total, 12)
     val newM = Math.floorMod(total, 12) + 1
-    return "${newY.toString().padStart(4, '0')}-${newM.toString().padStart(2, '0')}"
+    val yearStr = if (newY < 0) {
+        "-${(-newY).toString().padStart(4, '0')}"
+    } else {
+        newY.toString().padStart(4, '0')
+    }
+    return "$yearStr-${newM.toString().padStart(2, '0')}"
 }
 
 fun isValidMonth(month: String): Boolean {
@@ -124,12 +132,16 @@ fun specialDaysIn(month: String, profile: Profile): List<String> {
         .filter { gradeOn(it, profile) > 0 }
 }
 
+private val SPANISH_MONTH_NAMES = arrayOf(
+    "enero", "febrero", "marzo", "abril", "mayo", "junio",
+    "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
+)
+
 fun specialDayLabel(date: String): String {
-    if (date.length < 5) return date
-    val mm = date.substring(date.length - 5, date.length - 3)
-    val dd = date.substring(date.length - 2).toIntOrNull() ?: 0
-    val monthName = if (mm == "12") "diciembre" else "enero"
-    return "$dd de $monthName"
+    if (!validDate(date)) return date
+    val mm = date.substring(5, 7).toInt()
+    val dd = date.substring(8, 10).toInt()
+    return "$dd de ${SPANISH_MONTH_NAMES[mm - 1]}"
 }
 
 /**
@@ -233,6 +245,7 @@ fun fixedFor(month: String, profile: Profile, overrides: Overrides = Overrides()
  * del mes de cobro solo aplica a días del mismo curso, no a cursos anteriores.
  */
 fun extraFor(month: String, profile: Profile, overrides: Overrides = Overrides()): Double {
+    if (!MONTH_STRING_REGEX.matches(month)) return 0.0
     val mm = month.substring(5, 7)
     val payDate = "$month-01"
     if ((mm != "06" && mm != "12") || (profile.endDate.isNotEmpty() && payDate > profile.endDate)) {
@@ -287,6 +300,18 @@ fun rateFor(
             projectionRule = null,
             from = null,
             reason = "La fecha trabajada queda fuera del período de residencia. Revisa la fecha o el perfil.",
+        )
+    }
+    if (modeLabel(mode) == null) {
+        return RateInfo(
+            rate = null,
+            shiftAmount = null,
+            status = "error",
+            source = null,
+            specialRule = null,
+            projectionRule = null,
+            from = null,
+            reason = "Modalidad de guardia no válida.",
         )
     }
     if (manual != null) {
@@ -431,88 +456,103 @@ fun validate(state: AppState): List<String> {
     }
 
     for ((date, entry) in state.specialDays) {
-        val year = if (date.length >= 4) date.substring(0, 4) else ""
-        val label = "${specialDayLabel(date)} de $year"
+        val label = if (validDate(date)) {
+            "${specialDayLabel(date)} de ${date.substring(0, 4)}"
+        } else {
+            date.ifEmpty { "día especial" }
+        }
+        if (date !in SPECIAL_DATES) {
+            pushUnique(errors, "Fecha especial no admitida: $label.")
+        }
         if (entry.mode.isNotEmpty() && !isSpecialMode(entry.mode)) {
             pushUnique(errors, "Revisa la guardia del $label.")
         }
-        check(entry.hours, "horas del $label", 24.0)
+        if (entry.mode.isNotEmpty()) {
+            check(entry.hours, "horas del $label", 24.0)
+        }
     }
 
-    check(state.hours.labour, "horas labour", 744.0)
-    check(state.hours.holiday, "horas holiday", 744.0)
+    check(state.hours.labour, "guardias laborables", 744.0)
+    check(state.hours.holiday, "guardias festivas", 744.0)
 
     val o = state.overrides
-    for ((key, value, max) in listOf(
-        Triple("tax", o.tax, 100.0),
-        Triple("ss", o.ss, 1_000_000.0),
-        Triple("salary", o.salary, 1_000_000.0),
-        Triple("training", o.training, 1_000_000.0),
-        Triple("extra", o.extra, 1_000_000.0),
-        Triple("prorata", o.prorata, 1_000_000.0),
-        Triple("labour", o.labour, 1_000_000.0),
-        Triple("holiday", o.holiday, 1_000_000.0),
-        Triple("special", o.special, 1_000_000.0),
-        Triple("locatedSpecial", o.locatedSpecial, 1_000_000.0),
+    for ((label, value, max) in listOf(
+        Triple("IRPF manual", o.tax, 100.0),
+        Triple("Seguridad Social manual", o.ss, 1_000_000.0),
+        Triple("sueldo base", o.salary, 1_000_000.0),
+        Triple("complemento de formación", o.training, 1_000_000.0),
+        Triple("paga extra", o.extra, 1_000_000.0),
+        Triple("prorrata de pagas extra", o.prorata, 1_000_000.0),
+        Triple("guardias laborables", o.labour, 1_000_000.0),
+        Triple("guardias festivas", o.holiday, 1_000_000.0),
+        Triple("guardia especial presencial", o.special, 1_000_000.0),
+        Triple("guardia especial localizada", o.locatedSpecial, 1_000_000.0),
     )) {
-        if (value != null) check(value, "ajuste $key", max)
+        if (value != null) check(value, label, max)
     }
 
     val f = state.profile.forecast
-    for ((key, value) in listOf(
-        "labour" to f.labour,
-        "holiday" to f.holiday,
-        "locatedLabour" to f.locatedLabour,
-        "locatedHoliday" to f.locatedHoliday,
-        "specialGross" to f.specialGross,
-        "otherGross" to f.otherGross,
+    for ((label, value) in listOf(
+        "guardias laborables" to f.labour,
+        "guardias festivas" to f.holiday,
+        "guardias localizadas laborables" to f.locatedLabour,
+        "guardias localizadas festivas" to f.locatedHoliday,
+        "bruto de días especiales" to f.specialGross,
+        "otros devengos" to f.otherGross,
     )) {
-        check(value, "previsión $key", 1_000_000.0)
+        check(value, "previsión de $label", 1_000_000.0)
     }
-    for ((key, value) in listOf(
-        "grossOverride" to f.grossOverride,
-        "ssOverride" to f.ssOverride,
+    for ((label, value) in listOf(
+        "bruto anual previsto" to f.grossOverride,
+        "Seguridad Social anual prevista" to f.ssOverride,
     )) {
-        if (value != null) check(value, "previsión $key", 1_000_000.0)
+        if (value != null) check(value, label, 1_000_000.0)
     }
 
     val acc = state.profile.accumulated
-    check(acc.gross, "acumulado gross", 1_000_000.0)
-    check(acc.withheld, "acumulado withheld", 1_000_000.0)
-    if (o.tax == null &&
-        acc.enabled &&
-        isValidMonth(state.month) &&
-        acc.year != (state.month.substring(0, 4).toIntOrNull() ?: 0)
-    ) {
-        pushUnique(errors, "Los acumulados pertenecen a otro año. Cámbialos o desactívalos.")
+    if (acc.enabled) {
+        check(acc.gross, "bruto acumulado", 1_000_000.0)
+        check(acc.withheld, "IRPF retenido acumulado", 1_000_000.0)
+        if (o.tax == null &&
+            isValidMonth(state.month) &&
+            acc.year != (state.month.substring(0, 4).toIntOrNull() ?: 0)
+        ) {
+            pushUnique(errors, "Los acumulados pertenecen a otro año. Cámbialos o desactívalos.")
+        }
     }
 
-    check(state.vacation.average, "media vacacional", 1_000_000.0)
-    check(state.vacation.fraction, "fracción de vacaciones", 1.0)
+    if (state.vacation.enabled) {
+        check(state.vacation.average, "media vacacional", 1_000_000.0)
+        check(state.vacation.fraction, "fracción de vacaciones", 1.0)
+    }
     check(state.otherGross, "otros devengos", 1_000_000.0)
     check(state.otherDeductions, "otros descuentos", 1_000_000.0)
 
-    for ((key, value) in listOf(
-        "tax" to o.tax,
-        "ss" to o.ss,
-        "salary" to o.salary,
-        "training" to o.training,
-        "extra" to o.extra,
-        "prorata" to o.prorata,
+    for ((label, value) in listOf(
+        "IRPF manual" to o.tax,
+        "Seguridad Social manual" to o.ss,
+        "sueldo base" to o.salary,
+        "complemento de formación" to o.training,
+        "paga extra" to o.extra,
+        "prorrata de pagas extra" to o.prorata,
     )) {
-        checkCents(value, "ajuste $key")
+        checkCents(value, label)
     }
-    for ((key, value) in listOf(
-        "specialGross" to f.specialGross,
-        "otherGross" to f.otherGross,
-        "grossOverride" to f.grossOverride,
-        "ssOverride" to f.ssOverride,
+    for ((label, value) in listOf(
+        "bruto de días especiales" to f.specialGross,
+        "otros devengos" to f.otherGross,
+        "bruto anual previsto" to f.grossOverride,
+        "Seguridad Social anual prevista" to f.ssOverride,
     )) {
-        checkCents(value, "previsión $key")
+        checkCents(value, label)
     }
-    checkCents(acc.gross, "acumulado gross")
-    checkCents(acc.withheld, "acumulado withheld")
-    checkCents(state.vacation.average, "media vacacional")
+    if (acc.enabled) {
+        checkCents(acc.gross, "bruto acumulado")
+        checkCents(acc.withheld, "IRPF retenido acumulado")
+    }
+    if (state.vacation.enabled) {
+        checkCents(state.vacation.average, "media vacacional")
+    }
     checkCents(state.otherGross, "otros devengos")
     checkCents(state.otherDeductions, "otros descuentos")
 
@@ -525,6 +565,9 @@ fun validate(state: AppState): List<String> {
         pushUnique(errors, "Selecciona una situación fiscal admitida.")
     }
 
+    if (state.rows.size > 100) {
+        pushUnique(errors, "Puedes añadir como máximo 100 tramos de guardia.")
+    }
     for (row in state.rows) {
         if (!validDate(row.date) || row.date.substring(0, 7) > state.month) {
             pushUnique(
@@ -877,7 +920,7 @@ fun monthlyRaw(state: AppState): MonthlyRaw {
             "Proyección 2027: sueldo base estimado con el incremento estatal del 4,5 % sobre la tabla de 2026, pendiente del cierre del IPC y de la tabla SERMAS. Tope máximo de cotización publicado en el RDL 46/2026 (5.340,90 €) y tipos prorrogados; bases mínimas y reparto de solidaridad pendientes de orden anual. IRPF según algoritmo AEAT 2027 publicado (16/12/2026). MEI y mínimos formativos tienen reglas publicadas.",
         )
     }
-    if (state.rows.any { isSpecialMode(it.mode) }) {
+    if (state.rows.any { isSpecialMode(it.mode) && it.hours > 0.0 }) {
         warnings.add(
             "Hay tramos con modalidad especial de una versión anterior. Los días especiales tienen ahora su propio bloque cuando el mes trabajado es diciembre o enero: no repitas esas guardias.",
         )
@@ -1173,8 +1216,8 @@ fun calculate(state: AppState): CalculationResult {
             contributions = annual.ss,
             situation = state.profile.situation,
             minimumRate = TAX_MIN_SPECIAL_RATE,
-            accumulatedGross = accum.gross,
-            accumulatedWithheld = accum.withheld,
+            accumulatedGross = if (accum.enabled) accum.gross else 0.0,
+            accumulatedWithheld = if (accum.enabled) accum.withheld else 0.0,
             regularize = accum.enabled,
         ),
     )

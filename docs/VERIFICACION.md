@@ -23,8 +23,16 @@ Los criterios legales detallados (BOCM, BOE, RDL 37/2026, RD 951/2026, RDL 38/20
 
 ### Capa de aplicación (`:app`, `app/src/test/kotlin/es/sermas/nominamir/`)
 
-- `NominaViewModelTest.kt`: validación decimal estricta (entradas inválidas como `"abc"` o `"12..3"` conservan el texto literal y muestran error sin revertir a automático), edición de horas en días especiales (`0..24`), cambio Estimar/Comprobar, sugerencia de fechas típicas, tema y restablecimiento confirmado.
-- `StateRepositoryTest.kt`: serialización/deserialización JSON, migración/normalización y recuperación segura ante JSON corrupto.
+- `NominaViewModelTest.kt`: validación decimal estricta (entradas inválidas como `"abc"` o `"12..3"` conservan el texto literal y muestran error sin revertir a automático), seguridad ante `NaN` en tarifas especiales, aislamiento de errores de `Comprobar` respecto a `Estimar`/`Perfil`, limpieza al desactivar secciones, revalidación de `dateError` al cambiar mes/plazo, borrado de filas sin desplazamiento de borradores, serialización de `save()`/`reset()`, `saveProfileAndCalculate()`, edición de horas en días especiales (`0..24`), botón `±` y coma decimal en conciliación, tema y restablecimiento confirmado.
+- `StateRepositoryTest.kt`: serialización/deserialización JSON (incluida reapertura real de `.preferences_pb` con un `DataStore` nuevo), migración/normalización, recuperación segura ante JSON corrupto, propagación de `CancellationException` y estados `WRITE_ERROR`/`CORRUPT_RECOVERED`.
+
+## Ronda de corrección y optimización (19/12/2026)
+
+Tras la auditoría adversarial posterior a `19dc127` se reforzaron los tres ámbitos:
+
+- **Motor (`:core`):** comprobación de finitud tras escalado en `round`/`roundChecked`, tolerancia IEEE-754 bajo `2^52` en `round`/`toCents`/`formatPercent`, protección de desbordamiento y `−0,00 €` en `formatEur`/`formatReceiptText`, validación real ISO en `formatReviewDate*`/`specialDayLabel`, límite `rows.size <= 100`, exclusión de secciones desactivadas en `validate()`, mensajes de error íntegramente en español, `contributionIncrement` con base cero, migración mixta `MM-DD` + `YYYY-MM-DD`, claves canónicas en `SPECIAL_DATES`, aviso de filas especiales legadas solo con `hours > 0`, ausencia de etiqueta `SS provisional` con `overrides.ss` manual y notas de origen en `ReceiptLineItem.note`.
+- **UI y estado (`:app/src/`):** guarda `isFinite()` en vistas previas de tarifas especiales, desacoplamiento de errores ocultos, entrada de signo negativo `±` accesible, sincronización de `SystemBarStyle`/`WindowInsetsControllerCompat` al forzar tema claro/oscuro en API 26–35 (edge-to-edge), `.consumeWindowInsets(innerPadding)` antes de `.imePadding()`, serialización con `Mutex` en DataStore, pantalla de carga hasta `isLoaded`, `SavedStateHandle` y diseño adaptativo sin recortes a `360 dp`/`fontScale` elevado, además de paridad de detalles en recibo y accesibilidad TalkBack.
+- **Build, ProGuard/R8 y CI:** limpieza de reglas duplicadas/excesivas en `app/proguard-rules.pro` (apoyándose en `kotlinx-serialization-common.pro` y `kotlinx-serialization-r8.pro`, sin keeps globales de `KSerializer` ni `Companion`), filtrado `resourceConfigurations += "es"` (equivalente AGP `8.7.3` a `localeFilters`), exclusión de `DebugProbesKt.bin`, `META-INF/*.version` y `**/libdatastore_shared_counter.so` (solo usado por `MultiProcessCoordinator`, descartado por R8 en modo uniproceso), retirada de `testInstrumentationRunner` huérfano, `actions/setup-java@v5`, comprobación explícita de `ANDROID_HOME`, `retention-days: 14` y subida de reportes de test/lint en caso de fallo en `.github/workflows/ci.yml`.
 
 ## Comandos de verificación
 

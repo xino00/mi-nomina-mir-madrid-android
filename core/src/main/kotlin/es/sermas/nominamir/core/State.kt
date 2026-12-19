@@ -381,6 +381,9 @@ private val CORE_EXPECTED_SHAPE: JsonObject by lazy {
     }
 }
 
+private val ALLOWED_SPECIAL_DATES: Set<String> = SPECIAL_DATES.toSet()
+private val ANY_MONTH_REGEX = Regex("^(\\d{4})-(0[1-9]|1[0-2])$")
+
 private fun migrateV1Json(root: JsonObject): JsonObject? {
     val versionPrimitive = root["version"] as? JsonPrimitive ?: return null
     if (versionPrimitive.isString || versionPrimitive.longOrNull != 1L) return null
@@ -406,53 +409,70 @@ private fun migrateV1Json(root: JsonObject): JsonObject? {
             mutable["specialDays"] = CORE_EXPECTED_SHAPE.getValue("specialDays")
         }
         is JsonObject -> {
-            val hasLegacy = sd.keys.any(::isSpecialDayKey)
-            if (hasLegacy) {
-                if (!sd.values.all(::isJsonString)) return null
-                val migrated = LinkedHashMap<String, JsonElement>()
-                for (date in SPECIAL_DATES) {
-                    migrated[date] = buildJsonObject {
-                        put("mode", "")
-                        put("hours", defaultSpecialHours(date))
-                    }
+            val migrated = LinkedHashMap<String, JsonElement>()
+            for (date in SPECIAL_DATES) {
+                migrated[date] = buildJsonObject {
+                    put("mode", "")
+                    put("hours", defaultSpecialHours(date))
                 }
-                val month = (mutable["month"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-                val delay = (mutable["delay"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
-                if (month != null && delay != null && isValidMonth(month) && delay in 0..2) {
-                    val worked = addMonth(month, -delay)
-                    for ((day, modeEl) in sd) {
-                        if (!isSpecialDayKey(day)) continue
-                        val mode = modeEl.jsonPrimitive.content
-                        if (mode.isEmpty() || day.substring(0, 2) != worked.substring(5, 7)) continue
-                        val fullDate = "${worked.substring(0, 4)}-$day"
-                        if (migrated.containsKey(fullDate)) {
-                            migrated[fullDate] = buildJsonObject {
-                                put("mode", mode)
-                                put("hours", defaultSpecialHours(fullDate))
-                            }
-                        }
-                    }
-                }
-                mutable["specialDays"] = JsonObject(migrated)
-            } else {
-                val sdMutable = sd.toMutableMap()
-                for (date in SPECIAL_DATES) {
-                    if (!sdMutable.containsKey(date)) {
-                        sdMutable[date] = buildJsonObject {
-                            put("mode", "")
-                            put("hours", defaultSpecialHours(date))
-                        }
-                    }
-                }
-                // Validate any extra user entries have proper shape {mode: String, hours: Number}
-                for ((_, entry) in sdMutable) {
-                    if (entry !is JsonObject) return null
-                    val modeEl = entry["mode"] ?: return null
-                    val hoursEl = entry["hours"] ?: return null
-                    if (!isJsonString(modeEl) || !isJsonFiniteNumber(hoursEl)) return null
-                }
-                mutable["specialDays"] = JsonObject(sdMutable)
             }
+            val explicitDates = HashSet<String>()
+            val legacyEntries = mutableListOf<Pair<String, String>>()
+
+            // Aceptar solo claves canónicas YYYY-MM-DD (SPECIAL_DATES) o legadas MM-DD (SPECIAL_DAYS).
+            for ((key, value) in sd) {
+                when {
+                    key in ALLOWED_SPECIAL_DATES -> {
+                        if (value !is JsonObject) return null
+                        val modeEl = value["mode"] ?: return null
+                        val hoursEl = value["hours"] ?: return null
+                        if (!isJsonString(modeEl) || !isJsonFiniteNumber(hoursEl)) return null
+                        migrated[key] = value
+                        explicitDates.add(key)
+                    }
+                    isSpecialDayKey(key) -> {
+                        if (!isJsonString(value)) return null
+                        legacyEntries.add(key to value.jsonPrimitive.content)
+                    }
+                    else -> return null
+                }
+            }
+
+            if (legacyEntries.isNotEmpty()) {
+                val month = (mutable["month"] as? JsonPrimitive)
+                    ?.takeIf { it.isString }
+                    ?.content
+                    ?.takeIf { ANY_MONTH_REGEX.matches(it) }
+                val delay = (mutable["delay"] as? JsonPrimitive)
+                    ?.takeIf { !it.isString }
+                    ?.intOrNull
+                val worked = if (month != null && delay != null && delay in 0..2) {
+                    addMonth(month, -delay)
+                } else {
+                    null
+                }
+                for ((day, mode) in legacyEntries) {
+                    if (mode.isEmpty()) continue
+                    val workedYear = worked?.substring(0, 4)?.toIntOrNull()
+                    val targetDate = when {
+                        worked != null && day.substring(0, 2) == worked.substring(5, 7) ->
+                            "${worked.substring(0, 4)}-$day"
+                        month != null && (workedYear == null || workedYear !in 2026..2027) ->
+                            "${month.substring(0, 4)}-$day"
+                        else -> null
+                    }
+                    if (targetDate != null && targetDate !in ALLOWED_SPECIAL_DATES) {
+                        return null
+                    }
+                    if (targetDate != null && targetDate !in explicitDates) {
+                        migrated[targetDate] = buildJsonObject {
+                            put("mode", mode)
+                            put("hours", defaultSpecialHours(targetDate))
+                        }
+                    }
+                }
+            }
+            mutable["specialDays"] = JsonObject(migrated)
         }
         else -> return null
     }

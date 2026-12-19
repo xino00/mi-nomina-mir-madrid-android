@@ -2,6 +2,7 @@ package es.sermas.nominamir.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
@@ -13,12 +14,13 @@ import es.sermas.nominamir.core.decodeState
 import es.sermas.nominamir.core.defaultState
 import es.sermas.nominamir.core.encodeState
 import es.sermas.nominamir.core.normalizeState
-import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import java.io.IOException
 
 val Context.nominaDataStore: DataStore<Preferences> by preferencesDataStore(
-    name = "mi_nomina_mir_madrid"
+    name = "mi_nomina_mir_madrid",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
 )
 
 interface StateRepository {
@@ -33,17 +35,14 @@ class DataStoreStateRepository(
 
     override suspend fun load(): LoadedState {
         return try {
-            val prefs = dataStore.data
-                .catch { error ->
-                    if (error is IOException) {
-                        emit(emptyPreferences())
-                    } else {
-                        throw error
-                    }
-                }
-                .first()
-            val raw = prefs[STATE_JSON_KEY] ?: return LoadedState(state = defaultState(), error = false)
+            val prefs = dataStore.data.first()
+            val raw = prefs[STATE_JSON_KEY]
+                ?: return LoadedState(state = defaultState(), error = false)
             decodeState(raw)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: IOException) {
+            LoadedState(state = defaultState(), error = true)
         } catch (_: Exception) {
             LoadedState(state = defaultState(), error = true)
         }
@@ -57,6 +56,8 @@ class DataStoreStateRepository(
                 prefs[STATE_JSON_KEY] = json
             }
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             false
         }
@@ -68,6 +69,8 @@ class DataStoreStateRepository(
                 prefs.remove(STATE_JSON_KEY)
             }
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             false
         }

@@ -45,4 +45,5 @@
     <string name="reset_dialog_title">¿Restablecer todos los datos?</string>
     <string name="reset_dialog_body">Se eliminarán tu perfil, las guardias, los días especiales y los ajustes guardados en este dispositivo.</string>
     <string name="reset_done">Datos restablecidos a los valores iniciales.</string>
+    <string name="reset_error">No se pudieron borrar los datos guardados en el dispositivo.</string>
 </resources>

@@ -254,8 +254,16 @@ fun contributionFor(input: ContributionInput): ContributionResult {
  * Cuota adicional de las guardias de un mes ya cotizado sin ellas.
  */
 fun contributionIncrement(input: ContributionInput): ContributionIncrement {
-    val before = contributionFor(input.copy(guards = 0.0))
-    val after = contributionFor(input)
+    requirePositiveAmount("fixed", input.fixed)
+    requirePositiveAmount("prorata", input.prorata)
+    requirePositiveAmount("other", input.other)
+    requirePositiveAmount("guards", input.guards)
+    val afterRaw = round(input.fixed + input.prorata + input.other + input.guards)
+    requirePositiveAmount("Base sin topes", afterRaw)
+    val effectiveDays = input.contributionDays ?: if (afterRaw > 0.0) 30 else 0
+    val normalized = input.copy(contributionDays = effectiveDays)
+    val before = contributionFor(normalized.copy(guards = 0.0))
+    val after = contributionFor(normalized)
     val common = round(after.common - before.common)
     val unemployment = round(after.unemployment - before.unemployment)
     val training = round(after.training - before.training)

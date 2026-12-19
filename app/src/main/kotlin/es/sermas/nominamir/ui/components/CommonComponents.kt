@@ -28,6 +28,7 @@ import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedTextField
@@ -187,17 +188,29 @@ fun ExpandableSection(
     title: String,
     modifier: Modifier = Modifier,
     summary: String? = null,
+    expanded: Boolean? = null,
+    onExpandedChange: ((Boolean) -> Unit)? = null,
     initiallyExpanded: Boolean = false,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    var expanded by rememberSaveable { mutableStateOf(initiallyExpanded) }
+    var internalExpanded by rememberSaveable { mutableStateOf(initiallyExpanded) }
+    val isExpanded = expanded ?: internalExpanded
+    val toggle: () -> Unit = {
+        val next = !isExpanded
+        if (onExpandedChange != null) {
+            onExpandedChange(next)
+        } else {
+            internalExpanded = next
+        }
+    }
+
     Column(modifier = modifier.fillMaxWidth()) {
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 48.dp)
-                .clickable(role = Role.Button) { expanded = !expanded }
+                .clickable(role = Role.Button, onClick = toggle)
                 .padding(vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -216,13 +229,13 @@ fun ExpandableSection(
                 )
             }
             Icon(
-                imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                contentDescription = if (expanded) "Contraer $title" else "Expandir $title",
+                imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = if (isExpanded) "Contraer $title" else "Expandir $title",
                 tint = MaterialTheme.colorScheme.primary
             )
         }
         AnimatedVisibility(
-            visible = expanded,
+            visible = isExpanded,
             enter = expandVertically(),
             exit = shrinkVertically()
         ) {
@@ -237,6 +250,17 @@ fun ExpandableSection(
     }
 }
 
+fun toggleNumericSign(raw: String): String {
+    val trimmed = raw.trimStart()
+    val leadingSpaces = raw.length - trimmed.length
+    val prefix = if (leadingSpaces > 0) raw.substring(0, leadingSpaces) else ""
+    return when {
+        trimmed.startsWith('-') || trimmed.startsWith('−') -> prefix + trimmed.substring(1)
+        trimmed.startsWith('+') -> "$prefix-${trimmed.substring(1)}"
+        else -> "$prefix-$trimmed"
+    }
+}
+
 @Composable
 fun StrictDecimalField(
     label: String,
@@ -247,6 +271,7 @@ fun StrictDecimalField(
     supportingHint: String? = null,
     placeholder: String? = null,
     enabled: Boolean = true,
+    allowNegative: Boolean = false,
     allowResetToAuto: Boolean = false,
     isManual: Boolean = false,
     onResetToAuto: (() -> Unit)? = null,
@@ -263,6 +288,27 @@ fun StrictDecimalField(
             label = { Text(label) },
             placeholder = placeholder?.let { p -> { Text(p) } },
             suffix = suffix?.let { s -> { Text(s, style = MaterialTheme.typography.bodySmall) } },
+            trailingIcon = if (allowNegative) {
+                {
+                    IconButton(
+                        onClick = { onValueChange(toggleNumericSign(value)) },
+                        enabled = enabled,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .semantics { contentDescription = "Cambiar signo de $label" }
+                    ) {
+                        Text(
+                            text = "±",
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            } else {
+                null
+            },
             enabled = enabled,
             singleLine = true,
             isError = error != null,
@@ -282,13 +328,7 @@ fun StrictDecimalField(
             } else {
                 null
             },
-            modifier = Modifier
-                .fillMaxWidth()
-                .semantics {
-                    if (error != null) {
-                        contentDescription = "$label: error $error"
-                    }
-                }
+            modifier = Modifier.fillMaxWidth()
         )
         if (allowResetToAuto) {
             Row(

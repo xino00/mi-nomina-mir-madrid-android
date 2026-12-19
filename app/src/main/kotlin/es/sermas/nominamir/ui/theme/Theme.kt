@@ -1,14 +1,20 @@
 package es.sermas.nominamir.ui.theme
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 
 @Immutable
 data class NominaExtendedColors(
@@ -107,6 +113,7 @@ enum class UiThemeMode {
 @Composable
 fun MiNominaMirTheme(
     themeMode: UiThemeMode = UiThemeMode.SYSTEM,
+    onDarkThemeResolved: ((Boolean) -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
     val useDark = when (themeMode) {
@@ -114,6 +121,19 @@ fun MiNominaMirTheme(
         UiThemeMode.LIGHT -> false
         UiThemeMode.DARK -> true
     }
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        DisposableEffect(view, useDark) {
+            view.context.findActivity()?.window?.let { window ->
+                val controller = WindowCompat.getInsetsController(window, view)
+                controller.isAppearanceLightStatusBars = !useDark
+                controller.isAppearanceLightNavigationBars = !useDark
+            }
+            onDarkThemeResolved?.invoke(useDark)
+            onDispose {}
+        }
+    }
+
     val colorScheme = if (useDark) DarkColorScheme else LightColorScheme
     val extendedColors = if (useDark) DarkExtendedColors else LightExtendedColors
 
@@ -124,4 +144,10 @@ fun MiNominaMirTheme(
             content = content
         )
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

@@ -17,8 +17,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
-
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        resourceConfigurations += "es"
     }
 
     buildTypes {
@@ -43,7 +42,15 @@ android {
 
     packaging {
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "DebugProbesKt.bin",
+                "META-INF/*.version",
+            )
+        }
+        jniLibs {
+            // Unused by single-process preferencesDataStore (only MultiProcessCoordinator loads it).
+            excludes += "**/libdatastore_shared_counter.so"
         }
     }
 
